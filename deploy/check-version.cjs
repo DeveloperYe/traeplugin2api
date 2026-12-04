@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+// 版本/功能自检：某个部署目录里到底有没有这些修复。
+// 用途：多机部署时确认「本机跟上仓库了没」，比逐文件比 hash 靠谱
+//（发布仓库是脱敏副本，注释/路径不同也会让 hash 不一致）。
+//
+// 用法：
+//   node deploy/check-version.cjs                 # 检查本脚本所在仓库
+//   node deploy/check-version.cjs --dir D:\apps\trae2api
+//   node deploy/check-version.cjs --json
+//
+// 退出码：0 全部具备；1 有缺失。
+
+const fs = require("fs");
+const path = require("path");
+
+const args = process.argv.slice(2);
+const dirArg = args.indexOf("--dir");
+const dir = path.resolve(dirArg >= 0 ? args[dirArg + 1] : path.join(__dirname, ".."));
+const asJson = args.includes("--json");
+
+// [标签, 文件, 检查内容(字符串或正则), 说明]
+const FEATURES = [
+  ["creds.bundleCandidates", "lib/creds.cjs", "function bundleCandidates", "clientSecret 多路径探测（修 20107）"],
+  ["creds.saveTokenCache", "lib/creds.cjs", "function saveTokenCache", "面板登录后写网关自己的凭据缓存"],
+  ["creds.tightenAcl", "lib/creds.cjs", "function tightenAcl", "ACL 收紧但保留当前用户（修「读不到自己的缓存」）"],
+  ["creds.aclPrincipals", "lib/creds.cjs", "function aclPrincipals", "内置主体用 SID 表达，跨语言系统可用"],
+  ["creds.selfHeal", "lib/creds.cjs", "补授当前用户", "老坏 ACL 文件读时自动修复"],
+  ["server.diagnoseEmpty", "server.cjs", "diagnoseEmpty({ status: out.status", "空结果按证据归因（判定在 lib/status-map.cjs）"],
+  ["server.statusDetail", "server.cjs", "statusDetail", "请求日志记录失败细节"],
+  ["server.onCredsSaved", "server.cjs", "onCredsSaved", "登录成功即时切凭据，不用重启网关"],
+  ["tools.budget24000", "lib/tools-bridge.cjs", "const DEFAULT_BUDGET = 24000", "工具块兜底预算与默认配置一致"],
+  ["model.aliasGuard", "lib/models.cjs", "function resolveModel", "未知模型显式拦截 + 别名映射（防静默替换）"],
+  ["model.checkModel", "server.cjs", "async function checkModel", "两处入口都做模型名校验"],
+  ["heal.auto", "lib/healer.cjs", "function createHealer", "运行时挂死自动自愈（AHA 链路断开 → 重启 aiserver）"],
+  ["heal.endpoint", "server.cjs", "/api/heal", "手动触发自愈的接口"],
+  ["heal.probe", "server.cjs", "function startRuntimeProbe", "空闲期主动存活探测（缓存热时也能发现链路挂死）"],
+  ["heal.weighted", "lib/healer.cjs", "recentWeight", "失败带权重：真实对话单次即触发自愈"],
+  ["ws.check", "lib/workspace-check.cjs", "checkWorkspace", "声明的工作目录不存在时明确报错"],
+  ["ws.notice", "lib/workspace-notice.cjs", "buildNotice", "提示词层声明锚点不是工作目录"],
+  ["ws.declare", "lib/workspace-declare.cjs", "matchInLine", "声明识别收紧：关键词+分隔符+绝对路径，默认只看 system"],
+  ["rzn.context", "lib/trae.cjs", "flattenMessages", "历史思考回填（reasoning_context）"],
+  ["test.reasoningContext", "test-reasoning-context.cjs", null, "思考回填回归测试"],
+  ["test.workspaceDeclare", "test-workspace-declare.cjs", null, "防误命中回归测试"],
+  ["test.workspaceNotice", "test-workspace-notice.cjs", null, "工作区归属提示词回归测试"],
+  ["test.workspaceCheck", "test-workspace-check.cjs", null, "工作区校验回归测试"],
+  ["aha.addonCandidates", "lib/aha.cjs", "TRAE2API_AHA_ADDON", "zmq addon 支持自包含运行时与显式指定"],
+  ["test.addonResolve", "test-addon-resolve.cjs", null, "addon 三条解析路径的回归测试"],
+  ["runtime.restartSwitch", "start-runtime.ps1", "-Restart", "手动强制重启运行时"],
+  ["runtime.warmAfterRestart", "server.cjs", "async function warmupRuntime", "重启后自动预热，中断从 ~40s 降到几秒"],
+  ["watch.runtime", "deploy/watch-runtime.cjs", "短周期", "5s 周期：崩溃即拉起 + 自动预热"],
+  ["warm.runtime", "deploy/warm-runtime.cjs", "--dry-run", "不依赖网关的独立预热脚本"],
+  ["cdp.bundled", "lib/cdp.cjs", "function bundledCandidates", "自带 chrome-headless-shell 探测"],
+  ["cdp.launchArgs", "lib/cdp.cjs", "function launchArgs", "headless-shell 专用启动参数"],
+  ["login.ephemeralProfile", "lib/trae-login.cjs", "_cleanupProfile", "登录用完即删浏览器配置（不残留登录态）"],
+  ["panel.statusLabel", "public/index.html", "STATUS_LABEL", "结果列不再把失败显示成绿色 ok"],
+  ["panel.toolBlockCol", "public/index.html", "<th>工具块</th>", "请求日志列名准确"],
+  ["panel.safekeyHint", "public/index.html", "可缺", "safekey.bin 缺失不再被误判为故障"],
+  ["deploy.fetchBrowser", "deploy/fetch-browser.cjs", null, "按需下载浏览器内核"],
+  ["deploy.bootstrapBrowser", "deploy/bootstrap-runtime.ps1", "6.5) 自带浏览器内核", "自举路径也会拉内核"],
+  ["deploy.setupBrowser", "deploy/setup.ps1", "5.5) 可选：自带浏览器内核", "一键部署带内核"],
+  ["start.runtimeStarter", "start-runtime.ps1", null, "一条命令拉起运行时并等 connected"],
+  ["start.autoRuntime", "start-trae2api.ps1", "start-runtime.ps1", "网关启动时自动拉起运行时"],
+  ["docs.aiDeploy", "docs/AI-DEPLOY.md", null, "给 AI 的部署指令"],
+  ["test.credsAcl", "test-creds-acl.cjs", null, "凭据 ACL 回归测试"],
+  ["test.browserPick", "test-browser-pick.cjs", null, "浏览器选择回归测试"],
+  // 4.0.60–4.0.71 新增能力（缺了这些说明部署落后于 README 4.0.71）
+  ["toolcall.early", "server.cjs", "earlyCall", "工具调用早公告（检测到 CALL 先发 name-only tool_calls）"],
+  ["stream.keepalive", "server.cjs", "stream_keepalive_ms", "静默期发 delta:{} 空帧（修客户端 idle timeout）"],
+  ["idle.timeoutCfg", "lib/trae.cjs", "idle_timeout_ms", "空闲看门狗阈值可配（默认 600s，生产 240s）"],
+  ["cap.lengthMark", "server.cjs", "capHit", "打满模型输出上限标 finish_reason=length"],
+  ["models.capacity", "server.cjs", "function modelCapacity", "按模型覆盖上下文/输出容量并统一下发"],
+  ["models.aliasFields", "server.cjs", "max_input_tokens", "兼容别名 context_length / max_input_tokens / limit.*"],
+  ["config.jsonc", "lib/trae.cjs", "function stripJsonc", "config.json 支持 JSONC（注释/尾逗号）"],
+  ["health.checks", "lib/health.cjs", "function computeChecks", "/healthz 输出通道/工作区/凭据三项自检"],
+  ["tool.undeclaredGuard", "lib/tool-guard.cjs", "function partitionCalls", "未声明工具名回灌给上游（undeclared_tool_mode）"],
+  ["lib.caps", "lib/caps.cjs", "function computeCapHit", "容量口径与打满上限判定（可单测）"],
+  ["lib.streamMeta", "lib/stream-meta.cjs", "function shouldKeepalive", "保活判定与状态词表"],
+  ["lib.ratelimit", "lib/ratelimit.cjs", "function createLimiter", "/v1 每分钟与并发限流"],
+  ["log.rotate", "server.cjs", "rotateLogIfNeeded", "日志与 requests.jsonl 轮转"],
+  ["fatal.guard", "server.cjs", "unhandledRejection", "全局异常兜底"],
+  ["journal.reload", "server.cjs", "loadJournal();", "启动时回读 requests.jsonl（否则重启后面板日志为空）"],
+  ["cookie.secure", "lib/cookie.cjs", "function buildSessionCookie", "HTTPS 时给会话 Cookie 自动加 Secure"],
+  ["config.limitKeys", "config.example.json", "rate_limit_per_min", "示例配置含限流两个键"],
+  ["config.toolAliasKeys", "config.example.json", "tool_aliases", "示例配置含未声明工具的三个键"],
+  ["panel.newStatus", "public/index.html", "undeclared_tool", "面板状态标签覆盖 undeclared_tool"],
+  ["test.silentCatch", "test-silent-catch.cjs", null, "静默 catch 闸门测试"],
+  ["test.cookie", "test-cookie.cjs", null, "会话 Cookie 属性测试"],
+  ["test.noDeadCode", "test-no-dead-code.cjs", null, "死代码守卫（未用导入/未引用函数/孤儿模块）"],
+  ["call.position", "lib/call-parse.cjs", "function isLineStartCall", "CALL 位置判定（流式与解析共用）"],
+  ["test.callPosition", "test-call-position.cjs", null, "CALL 位置约束测试"],
+  ["call.fence", "lib/call-parse.cjs", "function findFencedCandidates", "代码块形态调用（call_format=fence）"],
+  ["call.fenceGuard", "lib/call-parse.cjs", "function hasUnterminatedFenceCall", "代码块参数未闭合判截断"],
+  ["test.callFence", "test-call-fence.cjs", null, "代码块调用形态测试"],
+  ["default.agentType", "config.example.json", "\"agent_type\": \"chat\"", "示例配置默认 agent 模式 chat"],
+["log.quiet", "lib/aha.cjs", "QUIET_COMMANDS", "轮询命令日志静默"],
+["settings.strict", "server.cjs", "WRITABLE_SETTINGS", "settings 未知键 400 + 可写键白名单"],
+["body.limit", "server.cjs", "CHAT_BODY_LIMIT", "chat 请求体上限按图片上限放宽"],
+["body.413", "server.cjs", "payload_too_large", "请求体超限返回 413"],
+["requests.n1", "lib/request-validate.cjs", "unsupported_parameter", "n>1 直接 400（校验在 request-validate）"],
+["fatal.shutdown", "server.cjs", "gracefulShutdownRef", "未捕获异常优雅停机"],
+["builder.fallback", "server.cjs", "BUILDER_FALLBACK_MS", "builder 卡死空闲兜底"],
+["builder.audit", "server.cjs", "builderFallback: builderFellBack", "审计记录是否兜底"],
+["test.builderFallback", "test-builder-fallback.cjs", null, "builder 兜底测试"],
+["default.model", "server.cjs", "trae.cfg.default_model || 'DeepSeek-V4-Pro'", "默认模型回落链"],
+["models.isDefault", "server.cjs", "is_default: String(trae.cfg.default_model", "/v1/models 标出配置的默认模型"],
+["test.modesDefault", "test-modes-default.cjs", null, "默认模型与 agent 模式文案测试"],
+["metrics.render", "lib/metrics.cjs", "function renderMetrics", "Prometheus 文本输出（纯函数）"],
+["route.metrics", "server.cjs", "p === '/metrics'", "/metrics 端点"],
+["route.tooltest", "server.cjs", "apiToolTest", "面板工具自测端点"],
+["test.metrics", "test-metrics.cjs", null, "metrics 渲染测试"],
+["test.p2", "test-p2-features.cjs", null, "P2 接线测试"],
+["error.respond", "lib/error-respond.cjs", "function respondInternalError", "请求异常兜底应答（500 / SSE error 帧）"],
+["journal.filter", "lib/journal-filter.cjs", "function filterJournal", "请求日志筛选与分页（纯函数）"],
+  ["request.validate", "lib/request-validate.cjs", "function validateChatBody", "请求体校验（畸形输入返 400）"],
+["validate.audit", "server.cjs", "'validate:' + v.code", "校验拒绝写审计行"],
+["config.bootTemplate", "server.cjs", "config.example.json", "首启默认取自示例配置模板"],
+["heal.supervisor", "server.cjs", "supervisorCheckAsync", "自愈前探测运行时看护器（异步）"],
+["abort.race", "lib/trae.cjs", "function raceAbort", "客户端中止可打断上游等待"],
+["aha.streamLost", "lib/aha.cjs", "已通知", "断链时通知在飞流（流式中途断开可秒级发现）"],
+["server.eaddrinuse", "server.cjs", "EADDRINUSE", "端口占用退出码 3（避免重启风暴）"],
+["guardian.eval", "lib/guardian.cjs", "function evaluateGuardian", "看护器判据（任务 + watch.log 两路）"],
+["aha.transportErr", "lib/aha.cjs", "transportErrorSince(", "记录/查询最近一次传输层错误"],
+["filter.agentFamily", "lib/journal-filter.cjs", "builder_with_mcp", "agent 族匹配（builder 覆盖 with_mcp）"],
+["gc.decide", "lib/runtime-gc.cjs", "function decideRuntimeGc", "运行时残留回收判据"],
+["fresh.sig", "lib/runtime-fresh.cjs", "function runtimeSignature", "通道签名（识别运行时被外部重启）"],
+["boot.warmup", "lib/boot-warmup.cjs", "function shouldRetryWarmup", "冷启动护栏判据"],
+["exports.gate", "test-unused-exports.cjs", "public-api-allow.json", "导出面守卫（死导出必须 0）"],
+["exports.allow", "tools/public-api-allow.json", "{", "导出例外清单（写明消费方）"],
+["error.code", "server.cjs", "code: 'upstream_interrupted'", "5xx 带机器可判的 error.code"],
+["error.code4xx", "server.cjs", "code: 'unknown_settings'", "面板/设置类 4xx 也带 code"],
+["error.codeauth", "server.cjs", "code: 'invalid_credentials'", "登录/鉴权类 4xx 也带 code"],
+["error.codenotfound", "server.cjs", "code: 'not_found'", "兜底 404 也带 code"],
+["e2e.prompt", "tools/verify-e2e.cjs", "E2E_PROMPT", "端到端可换提示词"],
+["e2e.stream", "tools/verify-e2e.cjs", "E2E_STREAM", "端到端可走非流式"],
+["error.code.internal", "server.cjs", "code: 'internal_error'", "面板 API 5xx 的 code"],
+["e2e.model", "tools/verify-e2e.cjs", "E2E_MODEL", "端到端可换模型"],
+["e2e.parse", "tools/e2e-parse.cjs", "function parseSse", "端到端 SSE 解析（纯函数）"],
+["e2e.judge", "tools/e2e-parse.cjs", "function judgeStream", "端到端判据（含工具调用形态）"],
+["e2e.tool", "tools/verify-e2e.cjs", "function toolChat", "端到端工具调用用例"],
+["docs.parse", "tools/doc-parse.cjs", "function parseTestCounts", "文档表格解析（纯函数）"],
+["test.filter", "tools/test-files.cjs", "function isRunnableTest", "测试是否该跑（内容标记判据）"],
+["test.runner", "tools/run-tests.cjs", "pickRunnable", "仓库自带全量 runner"],
+["test.mutate", "tools/mutation-check.cjs", "mutation-cases.json", "变异测试入口"],
+["test.cwd", "test-p2-features.cjs", "process.chdir(__dirname)", "测试不依赖启动 cwd"],
+["test.only", "tools/mutation-check.cjs", "--only", "变异测试可按子串过滤"],
+["test.assertQuality", "tools/assert-quality.cjs", "function findTautologies", "恒真断言扫描器"],
+["dead.const", "tools/dead-const.cjs", "function findUnusedTopConsts", "死常量扫描器"],
+["dead.constGate", "test-dead-const.cjs", "没有未引用的顶层常量", "死常量闸门（仓库 0 命中）"],
+["jsonc.noStringDamage", "lib/trae.cjs", "尾逗号必须在**字符串外**才剔除", "stripJsonc 不再改字符串内容"],
+["jsonc.fixedPoint", "test-config-jsonc.cjs", "不动点：纯 JSON 过 stripJsonc 后逐字节不变", "JSONC 不动点性质"],
+["health.freshTest", "test-health-drop.cjs", "没有任何入站帧", "fresh 回归（运行时已死不许报健康）"],
+["e2e.retry", "tools/verify-e2e.cjs", "E2E_RETRY", "端到端可选重试"],
+["runner.only", "tools/run-tests.cjs", "--only", "单测 runner 可按子串过滤"],
+["mutate.guardianHealth", "tools/mutation-cases.json", "lib/guardian.cjs", "变异覆盖看护器自检"],
+["mutation.backlog", "tools/mutation-backlog.md", "当前缺口", "变异覆盖缺口清单"],
+["mutation.backlogGate", "test-mutation-backlog.cjs", "恰好列出全部未覆盖模块", "清单与真实缺口一致"],
+["e2e.only", "tools/verify-e2e.cjs", "E2E_ONLY", "端到端用例可勾选"],
+["test.portable", "test-model-alias.cjs", "require(\"./lib/models.cjs\")", "测试不再硬编码绝对路径"],
+["portability.metrics", "tools/mutation-cases.json", "lib/metrics.cjs", "变异覆盖指标输出"],
+["portability.fresh", "tools/mutation-cases.json", "lib/runtime-fresh.cjs", "变异覆盖新鲜度判据"],
+["portability.gate", "test-portability.cjs", "没有未标记的平台假设", "可移植性闸门（测试+lib+server 0 命中）"],
+["platform.load", "test-platform-load.cjs", "都能加载", "平台加载闸门（无 Windows 变量时 lib 可 require）"],
+["cookie.attrs", "test-cookie.cjs", "Max-Age=604799", "Cookie 属性组合（Secure/Max-Age）"],
+["attachments.ssrf", "test-attachments.cjs", "SSRF：判定为内网", "SSRF 判据矩阵（含云元数据）"],
+["attachments.ttl", "test-attachments.cjs", "cleanup 删掉超过 TTL 的文件", "cleanup TTL 行为"],
+["verify.both", "tools/verify-both.cjs", "双端验证", "本机 + Linux 双端验证脚本"],
+["release.gate", "tools/verify-release.cjs", "发布闸门", "发布闸门（默认含 Linux 端）"],
+["gate.stamp", "tools/release-gate.cjs", "function judgeStamp", "发布凭据判据（HEAD/分支/双端/变异/保鲜期）"],
+["lock.judge", "tools/run-lock.cjs", "function judgeLock", "运行锁判据（占用/陈旧/非法 pid）"],
+["timing.median", "tools/timing.cjs", "function median", "测试耗时统计（中位数/慢文件）"],
+["upstreamError.classify", "lib/upstream-error.cjs", "function classifyUpstreamError", "上游错误归因（库忙/未就绪/限流/模型不存在）"],
+["upstreamError.retry", "lib/upstream-error.cjs", "function isRetryableDbBusy", "只有库忙可自动重试"],
+["upstreamError.wire", "server.cjs", "isRetryableDbBusy(out.errMsg)", "网关在未发送任何内容时重试一次"],
+["upstreamError.diag", "lib/status-map.cjs", "cls.kind === 'db-locked'", "库忙走专门的排查建议"],
+["upstreamError.test", "test-upstream-error.cjs", "不误命中", "归因含误命中反例"],
+["upstreamError.fault", "server.cjs", "db-busy-once", "库忙故障注入（端到端验证重试接线）"],
+["upstreamError.cap", "server.cjs", "DB_BUSY_RETRY_MAX_MS", "库忙重试只救速败（首轮耗时上限）"],
+["upstreamError.slow", "test-http-integration.cjs", "db-busy-slow-once", "长尾不重试的端到端用例"],
+["upstreamError.e2e", "test-http-integration.cjs", "库忙一次 → 自动重试后返回 200", "端到端证明重试真的发生"],
+["upstreamError.metric", "lib/metrics.cjs", "db_busy_retries", "库忙重试次数进 /metrics"],
+["timing.test", "test-timing.cjs", "slowReport", "慢文件报告的回归测试"],
+["lock.describe", "tools/run-lock.cjs", "function describeLock", "锁的描述（该等哪条命令）"],
+["timing.wire", "tools/run-tests.cjs", "slowReport(timings)", "run-tests 汇总打印慢文件"],
+["lock.test", "test-run-lock.cjs", "DEFAULT_STALE_MS", "锁判据的每条分支都有用例"],
+["lock.mutation", "tools/mutation-check.cjs", "另一个变异任务正在跑", "变异与其它测试互斥（退 3）"],
+["lock.runtests", "tools/run-tests.cjs", "此时单测结果不可信", "跑单测前先查锁"],
+["gate.only", "tools/verify-release.cjs", "--only", "发布闸门支持只跑匹配的静态闸门"],
+["gate.stampTest", "test-release-gate.cjs", "凭据版本不符", "凭据判据每条拒绝理由都有用例"],
+["ssrf.liveDns", "test-attachments.cjs", "TRAE2API_LIVE_DNS", "真实 DNS 对照（默认跳过）"],
+["push.gate", "tools/verify-release.cjs", "release-gate.json", "验证通过时写发布凭据"],
+["ssrf.lookupInject", "lib/attachments.cjs", "lookup = dns.promises.lookup", "SSRF 的 DNS 判据可注入"],
+["creds.resolveDirs", "lib/creds.cjs", "function resolveUserDirs", "凭据目录按平台选择（纯函数）"],
+["creds.pureTest", "test-creds-pure.cjs", "resolveUserDirs", "凭据纯判据两端测试"],
+["linux.addon", "README.md", "TRAE2API_AHA_ADDON", "Linux 的 zmq addon 来源说明"],
+["platform.creds", "lib/creds.cjs", "非 Windows 平台没有 DPAPI", "creds 在 Linux 上不再加载即崩"],
+["e2e.keysGate", "test-e2e-keys.cjs", "每个 key 都有对应的 want", "E2E_ONLY 声明与接线一致"],
+["healer.guard", "lib/healer.cjs", "已有自愈在跑", "自愈并发时不谎报已触发"],
+["portability.scanner", "tools/portability.cjs", "function findPortabilityIssues", "可移植性扫描器"],
+["e2e.toolHistory", "tools/verify-e2e.cjs", "function toolHistoryTurn", "工具历史端到端用例"],
+["mutate.textChanged", "test-mutation-manifest.cjs", "替换后文本没变化", "清单自检改判据（防误报）"],
+["e2e.multiTool", "tools/verify-e2e.cjs", "function toolChatMulti", "多工具端到端用例"],
+["test.assertGate", "test-assert-quality.cjs", "全仓库", "恒真断言闸门（全仓 0 命中）"],
+["e2e.toolStream", "tools/verify-e2e.cjs", "function toolChatStream", "流式工具调用用例"],
+["test.toolGuardMut", "tools/mutation-cases.json", "lib/tool-guard.cjs", "变异覆盖工具名守卫"],
+["test.reqValMut", "tools/mutation-cases.json", "lib/request-validate.cjs", "变异覆盖请求体校验"],
+["test.noTautology", "test-request-validate.cjs", "白名单内容不被悄悄改动", "白名单断言不许拿常量测自己"],
+["test.libMutate", "tools/mutation-cases.json", "lib/runtime-gc.cjs", "变异清单覆盖 lib 判据"],
+["gc.noDeadBranch", "lib/runtime-gc.cjs", "不可达代码", "runtime-gc 已删不可达分支（有证明）"],
+["test.mutateCases", "tools/mutation-cases.json", "parseSse", "变异清单"],
+["e2e.toolJudge", "tools/e2e-parse.cjs", "function judgeToolCall", "工具调用判据（双 finish 接受）"],
+["docs.totals", "tools/verify-docs.cjs", "README 总数行与实际不一致", "总数行自动核对"],
+["panel.errText", "public/index.html", "const errText =", "面板失败提示带 code"],
+["boot.wire", "server.cjs", "shouldRetryWarmup({ uptimeMs: bootUptimeMs", "冷启动护栏接线"],
+["health.model", "lib/model-health.cjs", "function summarizeModelHealth", "模型健康汇总"],
+["health.modelsRoute", "server.cjs", "x_health", "/v1/models 附 x_health"],
+["journal.firstByte", "server.cjs", "firstByteMs", "journal 记首字节"],
+["observe.inflight", "server.cjs", "oldestInflightMs", "/api/status 暴露在飞明细"],
+["guard.decide", "lib/gateway-guard.cjs", "function decideGatewayGuard", "重启时保留谁/杀谁的决策（纯函数）"],
+["guard.cli", "lib/gateway-guard.cjs", "require.main === module", "供工位脚本调用的 CLI 入口"],
+["heal.guard", "lib/heal-guard.cjs", "function checkHealRequest", "手动自愈准入判据"],
+["gc.absPath", "lib/runtime-gc.cjs", "String(f.path || f.name)", "GC 删除路径必须绝对"],
+["gc.inventory", "lib/runtime-gc.cjs", "inventoryOk", "进程清单不可信时不动活 pid"],
+["heal.route", "server.cjs", "checkHealRequest({", "apiHeal 走确认与健康门控"],
+["test.healGuard", "test-heal-guard.cjs", "checkHealRequest", "自愈准入测试"],
+["fresh.alive", "lib/runtime-fresh.cjs", "function isRuntimeFresh", "活性判据（fresh）"],
+["health.fresh", "lib/health.cjs", "fresh", "healthz 用 fresh 而不是 connected"],
+["probe.grace", "server.cjs", "运行时通道已变化", "probe 感知外部重启并重置宽限"],
+["gc.dirs", "server.cjs", "function gcDirs", "GC 同时清理两个 socket 目录"],
+["test.fresh", "test-runtime-fresh.cjs", "isRuntimeFresh", "活性/宽限测试"],
+["gc.runtimeCmd", "lib/runtime-gc.cjs", "function isRuntimeCmd", "识别运行时进程"],
+["gc.loop", "server.cjs", "runtimeGcOnce", "定时清理死 socket / 孤儿 aiserver"],
+["gc.status", "server.cjs", "runtime_gc:", "status 暴露回收计数"],
+["test.gc", "test-runtime-gc.cjs", "decideRuntimeGc", "残留回收测试"],
+["panel.warnOption", "public/index.html", "value=\"warn\"", "面板提供「仅警告」筛选"],
+["docs.journalFields", "docs/CONFIG.md", "statusDetail`", "journal 字段表（含 statusDetail）"],
+["empty.attrib", "lib/status-map.cjs", "transportError", "空回答归因到通道而非模型"],
+["runtime.age", "lib/runtime-age.cjs", "function shouldRecycleRuntime", "运行时长寿回收判据"],
+["server.guardianLoop", "server.cjs", "checkGuardian('boot')", "启动自检 + 定期复查"],
+["health.guardian", "lib/health.cjs", "checks.guardian", "healthz 暴露看护器状态"],
+["test.guardian", "test-guardian.cjs", "evaluateGuardian", "看护器/长寿回收测试"],
+["sent.toolCall", "server.cjs", "早公告也算已发给客户端", "工具调用已发即不可重试"],
+["aha.streamAbort", "lib/aha.cjs", "跳过注册", "中止后不注册流处理器"],
+["aha.socketEvents", "lib/aha.cjs", "sock.on('close'", "socket error/close 监听"],
+["abort.cleanup", "lib/trae.cjs", "onAbortCleanup", "中止时清理看门狗/订阅"],
+["status.interrupted", "lib/status-map.cjs", "function isUpstreamInterrupted", "上游中途断开判定"],
+["server.interruptGuard", "server.cjs", "isUpstreamInterrupted(out.status)", "中途断开收尾/单次重试"],
+["test.abortSignal", "test-abort-signal.cjs", "raceAbort", "中止传播与传输层分类测试"],
+["aha.answerStats", "lib/aha.cjs", "function answerStats", "代答计数（answered/unanswered/off）"],
+["status.answerMode", "server.cjs", "answer_mode: answerMode()", "/api/status 暴露代答模式"],
+["config.atomic", "lib/trae.cjs", "renameSync(tmp, CONFIG_FILE)", "配置原子写"],
+["config.bakRestore", "lib/trae.cjs", ".corrupt-", "配置损坏时从 .bak 回退"],
+["toolname.sanitize", "lib/tools-bridge.cjs", "function sanitizeToolName", "工具名清洗（防提示词注入）"],
+["ssrf.dns", "lib/attachments.cjs", "function assertPublicAddrs", "图片抓取按 DNS 结果判私网"],
+["test.requestValidate", "test-request-validate.cjs", "validateChatBody", "请求体校验测试"],
+["test.configAtomic", "test-config-atomic.cjs", ".corrupt-", "配置原子写/回退测试"],
+["status.map", "lib/status-map.cjs", "function diagnoseEmpty", "状态判定纯函数（空结果/超时/截断/成功链）"],
+["status.abort", "lib/status-map.cjs", "function statusOfRunAbort", "中止状态判定（client_gone / reasoning_aborted / error）"],
+["status.success", "lib/status-map.cjs", "function successStatus", "成功路径状态链（含 empty_content / truncated_output）"],
+["attach.dataurl", "lib/attachments.cjs", "function saveDataUrl", "图片 data URL 落盘"],
+["attach.remote", "lib/attachments.cjs", "function saveRemoteUrl", "图片远程抓取（含 SSRF 内网拒绝）"],
+["test.statusMap", "test-status-map.cjs", "statusOfRunAbort", "状态判定测试"],
+["test.attachments", "test-attachments.cjs", "saveRemoteUrl", "附件模块测试"],
+["test.libCoverage", "test-lib-coverage.cjs", "checkVersion.includes", "lib 覆盖闸门"],
+  ["test.httpIntegration", "test-http-integration.cjs", "FAULT_INJECT", "HTTP 集成测试"],
+  ["models.cacheFallback", "lib/trae.cjs", "_lastModelsError", "模型目录 RPC 失败时回退磁盘缓存"],
+["journal.agent", "lib/journal-filter.cjs", "qy.agent", "日志按 agent 模式（chat/builder）筛选"],
+["test.errorRespond", "test-error-respond.cjs", null, "异常兜底应答测试"],
+["test.journalFilter", "test-journal-filter.cjs", null, "日志筛选分页测试"],
+["settings.schema", "lib/settings-schema.cjs", "function applySettings", "面板设置键的校验（纯函数）"],
+  ["test.settingsSchema", "test-settings-schema.cjs", null, "面板设置键测试（截图级字段/排版断言）"],
+  ["stream.callHold", "lib/stream-call.cjs", "function planFlush", "流式扣留：句中 CALL 不作为正文流出"],
+  ["test.streamCall", "test-stream-call.cjs", null, "流式扣留测试"],
+  ["client.gone", "server.cjs", "client_gone", "客户端断开即中止上游"],
+  ["test.panelTables", "test-panel-tables.cjs", null, "面板表格与状态标签一致性测试"],
+  ["test.caps", "test-caps.cjs", null, "容量口径测试"],
+  ["test.keepalive", "test-keepalive.cjs", null, "保活与状态词表测试"],
+  ["test.ratelimit", "test-ratelimit.cjs", null, "限流器测试"],
+  ["test.toolWhitelist", "test-tool-whitelist.cjs", null, "工具名守卫回归测试"],
+  ["test.configJsonc", "test-config-jsonc.cjs", null, "配置 JSONC 容错回归测试"],
+  ["docs.config", "docs/CONFIG.md", null, "配置权威清单（键/环境变量/生效方式）"],
+  ["tools.verifyDocs", "tools/verify-docs.cjs", null, "文档校对工具（键/路由/文件/用例数）"],
+];
+
+const rows = [];
+let ok = 0, miss = 0;
+for (const [label, rel, needle, note] of FEATURES) {
+  const file = path.join(dir, rel);
+  let state, extra = "";
+  if (!fs.existsSync(file)) {
+    state = "缺失文件"; miss++;
+  } else if (needle === null) {
+    state = "具备"; ok++;
+  } else {
+    let text = "";
+    try { text = fs.readFileSync(file, "utf8"); } catch (e) { state = "读取失败"; miss++; rows.push({ label, rel, state, note }); continue; }
+    const hit = needle.startsWith("^") || needle.includes(".*")
+      ? new RegExp(needle).test(text)
+      : text.includes(needle);
+    state = hit ? "具备" : "未包含"; hit ? ok++ : miss++;
+  }
+  rows.push({ label, rel, state, note });
+}
+
+if (asJson) {
+  console.log(JSON.stringify({ dir, ok, miss, rows }, null, 2));
+} else {
+  console.log("部署目录: " + dir);
+  console.log("");
+  const w = Math.max(...rows.map((r) => r.label.length));
+  for (const r of rows) {
+    const mark = r.state === "具备" ? "✓" : "✗";
+    console.log("  " + mark + " " + r.label.padEnd(w) + "  " + r.state.padEnd(6) + "  " + r.note + "  (" + r.rel + ")");
+  }
+  console.log("");
+  console.log("合计 " + rows.length + " 项：具备 " + ok + "，缺 " + miss);
+  if (miss) {
+    console.log("");
+    console.log("缺的项说明这份部署早于对应修复 → 从仓库更新这些文件后重启网关（配置/文件改动无需改 data/）。");
+  }
+}
+process.exit(miss ? 1 : 0);
