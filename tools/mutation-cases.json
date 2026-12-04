@@ -1,0 +1,879 @@
+// 变异清单 —— 4.5.6
+// 每条：故意把某个纯函数改坏，看单测会不会红。0 存活才说明测试有效。
+// 维护规则：
+//   · from 必须在该文件里**恰好出现一次**（锚点漂移会被 test-mutation-manifest.cjs 抓到）
+//   · 只挑"判据类"的纯函数（解析 / 判断 / 计数），不挑 IO
+[
+  {
+    "name": "parseSse：工具名不累积（+= 改成 =）",
+    "helper": "tools/e2e-parse.cjs",
+    "test": "test-parse-sse.cjs",
+    "from": "if (fn.name) cur.name += String(fn.name);",
+    "to": "if (fn.name) cur.name = String(fn.name);"
+  },
+  {
+    "name": "parseSse：参数不累积（+= 改成 =）",
+    "helper": "tools/e2e-parse.cjs",
+    "test": "test-parse-sse.cjs",
+    "from": "if (fn.arguments) cur.args += String(fn.arguments);",
+    "to": "if (fn.arguments) cur.args = String(fn.arguments);"
+  },
+  {
+    "name": "judgeStream：不再拦坏帧（badFrames === 0 恒真）",
+    "helper": "tools/e2e-parse.cjs",
+    "test": "test-parse-sse.cjs",
+    "from": "const baseOk = r.badFrames === 0 && r.done === true;",
+    "to": "const baseOk = r.done === true;"
+  },
+  {
+    "name": "parseTestCounts：只读单元格第一个数字（丢掉 57 / 63 双分支）",
+    "helper": "tools/doc-parse.cjs",
+    "test": "test-doc-parse.cjs",
+    "from": "const nums = (m[2].match(/\\d+/g) || []).map(Number);",
+    "to": "const nums = (m[2].match(/\\d+/) || []).map(Number);"
+  },
+  {
+    "name": "checkDeclaredCount：数字比对恒真",
+    "helper": "tools/doc-parse.cjs",
+    "test": "test-doc-parse.cjs",
+    "from": "if (!nums.includes(Number(actual)))",
+    "to": "if (false)"
+  },
+  {
+    "name": "judgeToolCall：不再校验参数是合法 JSON",
+    "helper": "tools/e2e-parse.cjs",
+    "test": "test-parse-sse.cjs",
+    "from": "const argsOk = calls.every((c) => {",
+    "to": "const argsOk = true || calls.every((c) => {"
+  },
+
+  // ---------- 4.5.7：扩到 lib/ 的判据函数（风险比 tools/ 更高，之前没覆盖）----------
+  // 只挑「无依赖的纯判据模块」，这样变异体可以单独拷出去跑（清单测试会校验这一点）
+  {
+    "name": "stream-meta：保活边界 >= 改成 >（刚好到阈值不再算超时）",
+    "helper": "lib/stream-meta.cjs",
+    "test": "test-keepalive.cjs",
+    "from": "return Number(now) - Number(lastChunkAt) >= ka;",
+    "to": "return Number(now) - Number(lastChunkAt) > ka;"
+  },
+  {
+    "name": "stream-meta：isFailure 恒真（任何状态都算失败）",
+    "helper": "lib/stream-meta.cjs",
+    "test": "test-keepalive.cjs",
+    "from": "return levelOf(status) !== null;",
+    "to": "return true;"
+  },
+  {
+    "name": "model-health：p90 退化成 p50（高分位失去意义）",
+    "helper": "lib/model-health.cjs",
+    "test": "test-model-health.cjs",
+    "from": "p90Ms: quantile(sorted, 0.9),",
+    "to": "p90Ms: quantile(sorted, 0.5),"
+  },
+  {
+    "name": "model-health：样本数下限失效（少量样本也给结论）",
+    "helper": "lib/model-health.cjs",
+    "test": "test-model-health.cjs",
+    "from": "if (cur.samples < minSamples) continue;",
+    "to": "if (false) continue;"
+  },
+  {
+    "name": "runtime-gc：不再保护「当前通道」的 socket（会删掉网关正在用的那对文件）",
+    "helper": "lib/runtime-gc.cjs",
+    "test": "test-runtime-gc.cjs",
+    "from": "if (f.readyPid === currentPid) { stat.keptFiles += 1; continue; }",
+    "to": "if (false) { stat.keptFiles += 1; continue; }"
+  },
+  {
+    "name": "boot-warmup：冷启动窗口失效（任何时刻都允许重试）",
+    "helper": "lib/boot-warmup.cjs",
+    "test": "test-boot-warmup.cjs",
+    "from": "if (up > graceMs) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "heal-guard：健康时不再拒绝自愈（会对健康运行时动手）",
+    "helper": "lib/heal-guard.cjs",
+    "test": "test-heal-guard.cjs",
+    "from": "if (health.ok === true && !forced) {",
+    "to": "if (false) {"
+  },
+
+  // ---------- 4.5.7 追加：另外三个高风险判据（都会直接改对外行为）----------
+  {
+    "name": "caps：截断判定从「恰好等于」放宽成 >=（会误标 length）",
+    "helper": "lib/caps.cjs",
+    "test": "test-caps.cjs",
+    "from": "return used === cap;",
+    "to": "return used >= cap;"
+  },
+  {
+    "name": "status-map：上游 errMsg 不再是最高优先级（空结果归因会跑偏）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (status === 'error' || errMsg) {",
+    "to": "if (status === 'error') {"
+  },
+  {
+    "name": "ratelimit：每分钟窗口差一（第 perMin 次请求被提前拒）",
+    "helper": "lib/ratelimit.cjs",
+    "test": "test-ratelimit.cjs",
+    "from": "else if (rec.count >= perMin)",
+    "to": "else if (rec.count > perMin)"
+  },
+  {
+    "name": "ratelimit：并发上限差一（少挡一个并发）",
+    "helper": "lib/ratelimit.cjs",
+    "test": "test-ratelimit.cjs",
+    "from": "if (maxConcurrent > 0 && active >= maxConcurrent) {",
+    "to": "if (maxConcurrent > 0 && active > maxConcurrent) {"
+  },
+
+  // ---------- 4.5.8：对外行为最相关的两个纯函数（上轮报告里点名的两个）----------
+  {
+    "name": "tool-guard：归一化不再抹掉下划线（大小写/下划线宽容失效）",
+    "helper": "lib/tool-guard.cjs",
+    "test": "test-tool-whitelist.cjs",
+    "from": "const SEP = /[^a-z0-9]/g;",
+    "to": "const SEP = /[^a-z0-9_]/g;"
+  },
+  {
+    "name": "tool-guard：别名映射只认原样键（归一化键失效）",
+    "helper": "lib/tool-guard.cjs",
+    "test": "test-tool-whitelist.cjs",
+    "from": "const target = map[raw] ?? map[normalizeName(raw)];",
+    "to": "const target = map[raw];"
+  },
+  {
+    "name": "request-validate：agent_type 白名单丢掉 builder_with_mcp（合法请求被拒）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "const AGENT_TYPES = ['chat', 'builder', 'builder_with_mcp'];",
+    "to": "const AGENT_TYPES = ['chat', 'builder'];"
+  },
+  {
+    "name": "request-validate：角色白名单丢掉 developer（OpenAI 新名字被拒）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "const ROLES = ['system', 'developer', 'user', 'assistant', 'tool'];",
+    "to": "const ROLES = ['system', 'user', 'assistant', 'tool'];"
+  },
+  {
+    "name": "request-validate：tool_choice 白名单丢掉 required（强制调用被拒）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "const TOOL_CHOICES = ['none', 'auto', 'required'];",
+    "to": "const TOOL_CHOICES = ['none', 'auto'];"
+  },
+
+  // ---------- 4.5.9：第三批，正文解析与面板写入校验（错一个就影响正确性）----------
+  {
+    "name": "call-parse：CALL 识别丢掉词边界（RECALL / XXCALL 也会被当调用）",
+    "helper": "lib/call-parse.cjs",
+    "test": "test-call-parse.cjs",
+    "from": "  const re = /\\bCALL\\b/g;",
+    "to": "  const re = /CALL/g;"
+  },
+  {
+    "name": "call-parse：strict 判定恒假（首行 CALL 不再算 strict）",
+    "helper": "lib/call-parse.cjs",
+    "test": "test-call-parse.cjs",
+    "from": "const strict = /^\\s*CALL\\b/.test(firstLine);",
+    "to": "const strict = false;"
+  },
+  {
+    "name": "call-parse：位置违规不再影响正文（裸 CALL 会漏给客户端）",
+    "helper": "lib/call-parse.cjs",
+    "test": "test-call-parse.cjs",
+    "from": "if (!calls.length && !badSpans.length) {",
+    "to": "if (!calls.length) {"
+  },
+  {
+    "name": "settings-schema：call_format 白名单丢掉 raw（合法值被拒）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "const CALL_FORMATS = ['fence', 'raw'];",
+    "to": "const CALL_FORMATS = ['fence'];"
+  },
+  {
+    "name": "settings-schema：工具别名上限差一（第 100 条被误拒）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "if (entries.length > 100) return { error: '工具别名最多 100 条' };",
+    "to": "if (entries.length >= 100) return { error: '工具别名最多 100 条' };"
+  },
+  {
+    "name": "settings-schema：max_concurrent 上限放宽成 640（越界值被写入）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "if (!isInt(b.max_concurrent) || Number(b.max_concurrent) < 0 || Number(b.max_concurrent) > 64) {",
+    "to": "if (!isInt(b.max_concurrent) || Number(b.max_concurrent) < 0 || Number(b.max_concurrent) > 640) {"
+  },
+
+  // ---------- 4.5.10：第四批，流式 CALL 判定与工作区识别 ----------
+  {
+    "name": "stream-call：疑似调用扣留上限缩小到 40（裸 CALL 会被流出）",
+    "helper": "lib/stream-call.cjs",
+    "test": "test-stream-call.cjs",
+    "from": "const SUSPECT_MAX = 400;",
+    "to": "const SUSPECT_MAX = 40;"
+  },
+  {
+    "name": "stream-call：真调用判定放宽到 40 字符（正文里的 CALL 会被长期扣住）",
+    "helper": "lib/stream-call.cjs",
+    "test": "test-stream-call.cjs",
+    "from": "if (braceIdx >= 0 && braceIdx <= 4) return { isCall: true };",
+    "to": "if (braceIdx >= 0 && braceIdx <= 40) return { isCall: true };"
+  },
+  {
+    "name": "workspace-declare：分隔符丢掉「是」（「工作目录是 D:/x」不再识别）",
+    "helper": "lib/workspace-declare.cjs",
+    "test": "test-workspace-declare.cjs",
+    "from": "const DELIMS = [\"：\", \":\", \"=\", \"是\", \"为\", \"is\"];",
+    "to": "const DELIMS = [\"：\", \":\", \"=\", \"为\", \"is\"];"
+  },
+  {
+    "name": "workspace-declare：关键词丢掉「工作区」",
+    "helper": "lib/workspace-declare.cjs",
+    "test": "test-workspace-declare.cjs",
+    "from": "const KEYWORDS = [\"current working directory\", \"working directory\", \"project root\", \"workspace\", \"工作目录\", \"工作区\", \"项目根目录\", \"cwd\"];",
+    "to": "const KEYWORDS = [\"current working directory\", \"working directory\", \"project root\", \"workspace\", \"工作目录\", \"项目根目录\", \"cwd\"];"
+  },
+
+  // ---------- 4.5.10：stripJsonc（配置加载与 JSONC 解析的唯一入口，错一个字符就静默改配置）----------
+  {
+    "name": "stripJsonc：尾逗号不再剔除（带尾逗号的 config 直接解析失败）",
+    "helper": "lib/trae.cjs",
+    "test": "test-config-jsonc.cjs",
+    "from": "if (text[j] === '}' || text[j] === ']') continue;",
+    "to": "if (false) continue;"
+  },
+  {
+    "name": "stripJsonc：所有逗号都被当尾逗号删掉（JSON 直接坏掉）",
+    "helper": "lib/trae.cjs",
+    "test": "test-config-jsonc.cjs",
+    "from": "if (text[j] === '}' || text[j] === ']') continue;",
+    "to": "if (true) continue;"
+  },
+
+  // ---------- 4.5.11：第五批，兜底应答与多实例收敛（错一个就挂连接或杀错进程）----------
+  {
+    "name": "error-respond：已 destroy 的 res 被当成可写（会往死连接写）",
+    "helper": "lib/error-respond.cjs",
+    "test": "test-error-respond.cjs",
+    "from": "if (res.destroyed) return true;",
+    "to": "if (false) return true;"
+  },
+  {
+    "name": "error-respond：流式判断丢掉 SSE 头检查（会往非 SSE 流里塞 data 帧）",
+    "helper": "lib/error-respond.cjs",
+    "test": "test-error-respond.cjs",
+    "from": "if (started(res) && isSse) {",
+    "to": "if (started(res)) {"
+  },
+  {
+    "name": "error-respond：错误文案不再带原始 message（排障失去线索）",
+    "helper": "lib/error-respond.cjs",
+    "test": "test-error-respond.cjs",
+    "from": "const message = String((err && err.message) || err || 'internal error');",
+    "to": "const message = 'internal error';"
+  },
+  {
+    "name": "gateway-guard：不再优先保留监听端口的实例（可能杀掉正在服务的那个）",
+    "helper": "lib/gateway-guard.cjs",
+    "test": "test-gateway-guard.cjs",
+    "from": "const pool = listening.length ? listening : list;",
+    "to": "const pool = list;"
+  },
+  {
+    "name": "gateway-guard：并列时改成杀 pid 小的（保留者选择反转）",
+    "helper": "lib/gateway-guard.cjs",
+    "test": "test-gateway-guard.cjs",
+    "from": "return Number(a.pid) - Number(b.pid);",
+    "to": "return Number(b.pid) - Number(a.pid);"
+  },
+
+  // ---------- 4.5.12：第六批，看护器自检与 /healthz 三项（判错就等于看不见故障）----------
+  {
+    "name": "guardian：计划任务状态大小写敏感化（Running 被当成没在跑）",
+    "helper": "lib/guardian.cjs",
+    "test": "test-guardian.cjs",
+    "from": "const taskOk = taskState === 'Running';",
+    "to": "const taskOk = taskState === 'running';"
+  },
+  {
+    "name": "guardian：心跳阈值边界放宽（刚好超时也算活着）",
+    "helper": "lib/guardian.cjs",
+    "test": "test-guardian.cjs",
+    "from": "const watchOk = watchAgeMs != null && watchAgeMs <= staleMs;",
+    "to": "const watchOk = watchAgeMs != null && watchAgeMs < staleMs + 3600e3;"
+  },
+  {
+    "name": "guardian：任务探测失败但有心跳时误报「无法确认」",
+    "helper": "lib/guardian.cjs",
+    "test": "test-guardian.cjs",
+    "from": "if (watchAgeMs == null && taskState == null) {",
+    "to": "if (watchAgeMs == null) {"
+  },
+  {
+    "name": "health：fresh 恒真（运行时已死仍报健康）",
+    "helper": "lib/health.cjs",
+    "test": "test-health-drop.cjs",
+    "from": "const fresh = i.fresh === undefined ? (connected && !!socket) : i.fresh === true;",
+    "to": "const fresh = true;"
+  },
+  {
+    "name": "health：工作区不再校验可写（只读目录也报 ok）",
+    "helper": "lib/health.cjs",
+    "test": "test-health-drop.cjs",
+    "from": "ok: !!ws && wsExists === true && (wsWritable === null || wsWritable === true),",
+    "to": "ok: !!ws && wsExists === true,"
+  },
+  {
+    "name": "health：工作区存在性不检查（目录不存在也报 ok）",
+    "helper": "lib/health.cjs",
+    "test": "test-health-drop.cjs",
+    "from": "if (ws && i.fsExists) wsExists = !!i.fsExists(ws);",
+    "to": "wsExists = true;"
+  },
+
+  // ---------- 4.5.13：第七批，长寿回收与模型名解析（判错就会杀掉在跑的请求 / 静默换模型）----------
+  {
+    "name": "runtime-age：有 1 个在途请求也允许回收（会打断正在跑的请求）",
+    "helper": "lib/runtime-age.cjs",
+    "test": "test-guardian.cjs",
+    "from": "if (inflight > 0) return { recycle: false, ageHours, reason: 'busy' };",
+    "to": "if (inflight > 1) return { recycle: false, ageHours, reason: 'busy' };"
+  },
+  {
+    "name": "runtime-age：maxAgeHours=0 不再等于关闭（默认就会回收）",
+    "helper": "lib/runtime-age.cjs",
+    "test": "test-guardian.cjs",
+    "from": "if (!(maxAgeHours > 0)) return { recycle: false, ageHours, reason: 'disabled' };",
+    "to": "if (!(maxAgeHours >= 0)) return { recycle: false, ageHours, reason: 'disabled' };"
+  },
+  {
+    "name": "runtime-age：冷却期失效（会连续回收）",
+    "helper": "lib/runtime-age.cjs",
+    "test": "test-guardian.cjs",
+    "from": "if (cooldownMs > 0 && lastAt && now - lastAt < cooldownMs) {",
+    "to": "if (false) {"
+  },
+  {
+    "name": "models：别名匹配改成大小写敏感（回退到未命中）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "const aliasKey = Object.keys(aliasMap).find((k) => k.toLowerCase() === req.toLowerCase());",
+    "to": "const aliasKey = Object.keys(aliasMap).find((k) => k === req);"
+  },
+  {
+    "name": "models：目录精确匹配改成大小写敏感（大小写不同就 404）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "const hit = names.find((n) => n.toLowerCase() === target.toLowerCase());",
+    "to": "const hit = names.find((n) => n === target);"
+  },
+  {
+    "name": "models：显示名匹配失效（按界面名调用会 404）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "const byDisp = disp.find((m) => m && m.display_name && norm(m.display_name) === t);",
+    "to": "const byDisp = disp.find((m) => m && m.display_name && m.display_name === target);"
+  },
+
+  // ---------- 4.5.14：第八批，指标输出与运行时新鲜度 ----------
+  {
+    "name": "metrics：空结果分位不再返回 null（渲染成 0 会误导监控）",
+    "helper": "lib/metrics.cjs",
+    "test": "test-metrics.cjs",
+    "from": "if (!list.length) { out[q] = null; continue; }",
+    "to": "if (!list.length) { out[q] = 0; continue; }"
+  },
+  {
+    "name": "metrics：分位用 floor 而不是 ceil（p90 取到偏小的值）",
+    "helper": "lib/metrics.cjs",
+    "test": "test-metrics.cjs",
+    "from": "const idx = Math.min(list.length - 1, Math.max(0, Math.ceil(q * list.length) - 1));",
+    "to": "const idx = Math.min(list.length - 1, Math.max(0, Math.floor(q * list.length) - 1));"
+  },
+  {
+    "name": "metrics：同指标重复输出 HELP/TYPE（严格解析器直接判非法）",
+    "helper": "lib/metrics.cjs",
+    "test": "test-metrics.cjs",
+    "from": "if (!emitted.has(name)) {",
+    "to": "if (true) {"
+  },
+  {
+    "name": "metrics：标签值不再转义引号（一条脏 label 就能毁掉整份输出）",
+    "helper": "lib/metrics.cjs",
+    "test": "test-metrics.cjs",
+    "from": "const esc = (v) => String(v).replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"');",
+    "to": "const esc = (v) => String(v).replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, ' ');"
+  },
+  {
+    "name": "runtime-fresh：未连接不再直接判 false（undefined 也当连上）",
+    "helper": "lib/runtime-fresh.cjs",
+    "test": "test-runtime-fresh.cjs",
+    "from": "if (connected !== true) return false;",
+    "to": "if (!connected) return false;"
+  },
+  {
+    "name": "runtime-fresh：没有时间戳时判成不新鲜（刚连接就误报）",
+    "helper": "lib/runtime-fresh.cjs",
+    "test": "test-runtime-fresh.cjs",
+    "from": "if (!since) return true;   // 没有时间戳可比，不误判为不新鲜",
+    "to": "if (!since) return false;"
+  },
+  {
+    "name": "runtime-fresh：静默窗口下限被抬到 5 分钟（死连接 45s 内仍报新鲜）",
+    "helper": "lib/runtime-fresh.cjs",
+    "test": "test-runtime-fresh.cjs",
+    "from": "return t - since <= Math.max(5e3, Number(maxSilenceMs) || 45e3);",
+    "to": "return t - since <= Math.max(300e3, Number(maxSilenceMs) || 45e3);"
+  },
+
+  // ---------- 4.5.15：第九批，自愈判定与工作区提示词 ----------
+  {
+    "name": "healer：总权重刚好等于阈值时不触发（差一点就永远不自愈）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (total < threshold) return false;",
+    "to": "if (total <= threshold) return false;"
+  },
+  {
+    "name": "healer：冷却期失效（会连续重启运行时）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (t - lastHealAt < cooldownMs) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "healer：enabled=false 也照样自愈（开关形同虚设）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (!enabled) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "healer：正在自愈时又触发一次（并发重启）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (healing) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "healer：失败权重被忽略（一次重失败只算一次轻失败）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "failures.push({ t, kind, weight: Math.max(1, Number(weight) || 1) });",
+    "to": "failures.push({ t, kind, weight: 1 });"
+  },
+  {
+    "name": "healer：统计窗口不再清理过期失败（很久以前的失败也算数）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (failures.length && failures[0].t < from) failures = failures.filter((f) => f.t >= from);",
+    "to": "if (false) failures = failures;"
+  },
+  {
+    "name": "healer：自愈进行中不设守卫（noteFailure 返回值会说谎）",
+    "helper": "lib/healer.cjs",
+    "test": "test-runtime-healer.cjs",
+    "from": "if (healing) {",
+    "to": "if (false) {"
+  },
+  {
+    "name": "workspace-notice：锚点为空时也拼「目录  **无效**」（空路径照样断言）",
+    "helper": "lib/workspace-notice.cjs",
+    "test": "test-workspace-notice.cjs",
+    "from": "if (a) L.push(\"网关设置里拼进来的项目目录 \" + a + \" **无效**：它只用于建立上游连接，不是本次的工作目录。\");",
+    "to": "if (true) L.push(\"网关设置里拼进来的项目目录 \" + a + \" **无效**：它只用于建立上游连接，不是本次的工作目录。\");"
+  },
+
+  // ---------- 4.5.16：第十批，面板 Cookie 与图片附件 ----------
+  {
+    "name": "cookie：多跳代理不再取第一段（https, http 被判成非 https）",
+    "helper": "lib/cookie.cjs",
+    "test": "test-cookie.cjs",
+    "from": "return proto.split(',')[0].trim().toLowerCase() === 'https';",
+    "to": "return proto.trim().toLowerCase() === 'https';"
+  },
+  {
+    "name": "cookie：HTTP 部署也加 Secure（浏览器直接不认这个 cookie）",
+    "helper": "lib/cookie.cjs",
+    "test": "test-cookie.cjs",
+    "from": "if (o.secure) parts.push('Secure');       // LAN HTTP 部署拿不到 Secure，只有 https 才加",
+    "to": "if (true) parts.push('Secure');       // LAN HTTP 部署拿不到 Secure，只有 https 才加"
+  },
+  {
+    "name": "cookie：Max-Age=0 也写进去（清理语义与登录语义混淆）",
+    "helper": "lib/cookie.cjs",
+    "test": "test-cookie.cjs",
+    "from": "if (maxAge > 0) parts.push('Max-Age=' + maxAge);",
+    "to": "if (maxAge >= 0) parts.push('Max-Age=' + maxAge);"
+  },
+  {
+    "name": "cookie：Max-Age 不取整（小数写进 Set-Cookie，属非法值）",
+    "helper": "lib/cookie.cjs",
+    "test": "test-cookie.cjs",
+    "from": "const maxAge = Number.isFinite(Number(o.maxAgeSec)) ? Math.floor(Number(o.maxAgeSec)) : 0;",
+    "to": "const maxAge = Number.isFinite(Number(o.maxAgeSec)) ? Number(o.maxAgeSec) : 0;"
+  },
+  {
+    "name": "attachments：TTL 判反（留下过期、删掉刚写的）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "try { if (now - fs.statSync(p).mtimeMs > TTL_MS) fs.unlinkSync(p); } catch {}",
+    "to": "try { if (now - fs.statSync(p).mtimeMs < TTL_MS) fs.unlinkSync(p); } catch {}"
+  },
+  {
+    "name": "attachments：命中时不刷新 mtime 反而重写（去重语义丢了）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "if (!fs.existsSync(file)) fs.writeFileSync(file, buf);",
+    "to": "if (!fs.existsSync(file)) fs.writeFileSync(file, buf); else fs.writeFileSync(file, buf);"
+  },
+  {
+    "name": "attachments：SSRF 防护漏掉 IPv6 ULA（可抓内网）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "if (/^f[cd][0-9a-f]{2}:/i.test(s)) return true;   // IPv6 ULA",
+    "to": "if (false) return true;   // IPv6 ULA"
+  },
+  {
+    "name": "attachments：SSRF 防护漏掉链路本地 169.254（云元数据！）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "if (/^(127\\.|10\\.|169\\.254\\.|0\\.0\\.0\\.0$|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(v4)) return true;",
+    "to": "if (/^(127\\.|10\\.|0\\.0\\.0\\.0$|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(v4)) return true;"
+  },
+  {
+    "name": "creds：平台判断恒真（Linux 也去 Windows 的 AppData 找凭据）",
+    "helper": "lib/creds.cjs",
+    "test": "test-creds-pure.cjs",
+    "from": "const win = platform === 'win32';",
+    "to": "const win = true;"
+  },
+  {
+    "name": "creds：Windows 兜底目录写成 .config（Windows 上找不到 VS Code 凭据）",
+    "helper": "lib/creds.cjs",
+    "test": "test-creds-pure.cjs",
+    "from": "const appData = env.APPDATA || (win ? path.join(home, 'AppData', 'Roaming') : path.join(home, '.config'));",
+    "to": "const appData = env.APPDATA || path.join(home, '.config');"
+  },
+  {
+    "name": "creds：state.vscdb 路径少一层 User（永远找不到桌面凭据）",
+    "helper": "lib/creds.cjs",
+    "test": "test-creds-pure.cjs",
+    "from": "db: path.join(appData, 'Code', 'User', 'globalStorage', 'state.vscdb'),",
+    "to": "db: path.join(appData, 'Code', 'globalStorage', 'state.vscdb'),"
+  },
+  {
+    "name": "creds：ACL 清单漏掉当前用户（进程把自己锁在外面）",
+    "helper": "lib/creds.cjs",
+    "test": "test-creds-pure.cjs",
+    "from": "if (user) list.push(user + ':F');",
+    "to": "if (false) list.push(user + ':F');"
+  },
+  {
+    "name": "creds：aclPrincipalNames 不再去掉 :F（icacls /remove:d 参数非法）",
+    "helper": "lib/creds.cjs",
+    "test": "test-creds-pure.cjs",
+    "from": "return aclPrincipals().map((x) => x.replace(/:F$/, ''));",
+    "to": "return aclPrincipals();"
+  },
+  {
+    "name": "attachments：DNS 结果只看第一条（混合列表里的内网被放过）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "for (const a of addrs) {",
+    "to": "for (const a of addrs.slice(0, 1)) {"
+  },
+  {
+    "name": "attachments：空解析结果不报错（放任 fetch 自己再解析一次）",
+    "helper": "lib/attachments.cjs",
+    "test": "test-attachments.cjs",
+    "from": "if (!addrs || !addrs.length) throw new Error('无法解析图片域名: ' + host);",
+    "to": "if (!addrs) throw new Error('无法解析图片域名: ' + host);"
+  },
+  {
+    "name": "status-map：客户端断开不再单独归因（和普通 error 混在一起）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (clientGone) return 'client_gone';",
+    "to": "if (clientGone) return 'error';"
+  },
+  {
+    "name": "status-map：思考超预算被掐断不再单独归因",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (abortedForReasoning) return 'reasoning_aborted';",
+    "to": "if (false) return 'reasoning_aborted';"
+  },
+  {
+    "name": "status-map：摘要请求不再豁免截断守卫（DSH 压缩会被误判截断）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (isCompactionReq) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "status-map：已有调用时仍可能被判截断（正常工具调用被误杀）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (!useTools || hasCalls) return false;",
+    "to": "if (!useTools) return false;"
+  },
+  {
+    "name": "status-map：只出思考不再判 empty_content",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "if (onlyThinking) return 'empty_content';",
+    "to": "if (false) return 'empty_content';"
+  },
+  {
+    "name": "status-map：只看 timeout 不看 idle_timeout（看门狗超时不被识别）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "return status === 'idle_timeout' || status === 'timeout';",
+    "to": "return status === 'timeout';"
+  },
+  {
+    "name": "request-validate：assistant 带 tool_calls 时空正文被拒（多轮工具对话直接不可用）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "if ((c === null || c === undefined) && !(m.role === 'assistant' && hasCalls)) {",
+    "to": "if ((c === null || c === undefined)) {"
+  },
+  {
+    "name": "request-validate：n=2 被放过（Trae 通道单候选，会静默只返回一条）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "if (n > 1) return fail('unsupported_parameter', 'n', '网关只支持 n=1（Trae 通道单候选）；请把 n 去掉或设为 1');",
+    "to": "if (n > 2) return fail('unsupported_parameter', 'n', '网关只支持 n=1（Trae 通道单候选）；请把 n 去掉或设为 1');"
+  },
+  {
+    "name": "request-validate：负数 max_tokens 被放过（上游行为未定义）",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "if (!Number.isFinite(n) || n < 0) {",
+    "to": "if (!Number.isFinite(n)) {"
+  },
+  {
+    "name": "request-validate：tool_calls 里的 function.name 不再校验",
+    "helper": "lib/request-validate.cjs",
+    "test": "test-request-validate.cjs",
+    "from": "const fn = tc.function;\n        if (!isPlainObject(fn) || typeof fn.name !== 'string' || !fn.name.trim()) {",
+    "to": "const fn = tc.function;\n        if (false) {"
+  },
+  {
+    "name": "release-gate：Linux 没过也放行（又回到「只在本机绿」）",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "if (!stamp.linux || stamp.linux.ok !== true || !(Number(stamp.linux.cases) > 0)) {",
+    "to": "if (false) {"
+  },
+  {
+    "name": "release-gate：HEAD 变了也放行（改了代码还能用旧凭据推）",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "return { ok: false, reason: 'HEAD 变了（凭据 ' + stamp.head + '，现在 ' + String(head || '').slice(0, 12) + '）—— 改了代码就得重跑' };",
+    "to": "return { ok: true, reason: 'HEAD 忽略' };"
+  },
+  {
+    "name": "release-gate：分支不符也放行（main 的凭据能推 feat/linux）",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "return { ok: false, reason: '分支不符（凭据 ' + stamp.branch + '，现在 ' + branch + '）' };",
+    "to": "return { ok: true, reason: '分支忽略' };"
+  },
+  {
+    "name": "release-gate：凭据永不过期（昨天的凭据也能推）",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "if (!(age >= 0) || age > maxAgeMs) {",
+    "to": "if (false) {"
+  },
+  {
+    "name": "release-gate：变异没全杀也放行",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "if (Number(stamp.mutation.killed) !== Number(stamp.mutation.total)) {",
+    "to": "if (false) {"
+  },
+  {
+    "name": "boot-warmup：错误形态不再校验（任何错误都在冷启动期重试，掩盖真故障）",
+    "helper": "lib/boot-warmup.cjs",
+    "test": "test-boot-warmup.cjs",
+    "from": "if (!WARMUP_DETAIL_RE.test(String(o.errMsg || ''))) return false;",
+    "to": "if (false) return false;"
+  },
+  {
+    "name": "boot-warmup：没给 status 时不再按上游错误处理（空 status 被拦）",
+    "helper": "lib/boot-warmup.cjs",
+    "test": "test-boot-warmup.cjs",
+    "from": "return st === '' || st === 'upstream_error' || st === 'upstream_interrupted' || st === 'agent_offline';",
+    "to": "return st === 'upstream_error' || st === 'upstream_interrupted' || st === 'agent_offline';"
+  },
+  {
+    "name": "boot-warmup：超时类状态也被重试（用户等待时间翻倍）",
+    "helper": "lib/boot-warmup.cjs",
+    "test": "test-boot-warmup.cjs",
+    "from": "return st === '' || st === 'upstream_error' || st === 'upstream_interrupted' || st === 'agent_offline';",
+    "to": "return st === '' || st === 'upstream_error' || st === 'upstream_interrupted' || st === 'agent_offline' || st === 'timeout';"
+  },
+  {
+    "name": "heal-guard：不认 query 里的 confirm（只能用 body）",
+    "helper": "lib/heal-guard.cjs",
+    "test": "test-heal-guard.cjs",
+    "from": "const confirmed = body.confirm === 'heal' || /(?:^|&)confirm=heal(?:&|$)/.test(query);",
+    "to": "const confirmed = body.confirm === 'heal';"
+  },
+  {
+    "name": "heal-guard：force 只要真值就认（字符串 false 也会被当成强制）",
+    "helper": "lib/heal-guard.cjs",
+    "test": "test-heal-guard.cjs",
+    "from": "const forced = body.force === true;",
+    "to": "const forced = !!body.force;"
+  },
+  {
+    "name": "heal-guard：健康时返回 400 而不是 409（客户端无法区分「没确认」与「拒绝了」）",
+    "helper": "lib/heal-guard.cjs",
+    "test": "test-heal-guard.cjs",
+    "from": "      code: 409,",
+    "to": "      code: 400,"
+  },
+  {
+    "name": "run-lock：锁永不过期（进程被强杀后残留锁会永久挡住测试）",
+    "helper": "tools/run-lock.cjs",
+    "test": "test-run-lock.cjs",
+    "from": "if (age > staleMs) {",
+    "to": "if (age > staleMs * 1000) {"
+  },
+  {
+    "name": "run-lock：持锁进程已死仍算占用（正常流程被永久拦住）",
+    "helper": "tools/run-lock.cjs",
+    "test": "test-run-lock.cjs",
+    "from": "if (!alive) return { busy: false, stale: true, reason: '持锁进程 ' + pid + ' 已不在（视为陈旧）' };",
+    "to": "if (false) return { busy: false, stale: true, reason: '持锁进程 ' + pid + ' 已不在（视为陈旧）' };",
+  },
+  {
+    "name": "run-lock：非法 pid 当有效（0/负数被当成真进程）",
+    "helper": "tools/run-lock.cjs",
+    "test": "test-run-lock.cjs",
+    "from": "if (!(pid > 0)) return { busy: false, stale: true, reason: '锁里没有有效 pid（视为陈旧）' };",
+    "to": "if (!pid) return { busy: false, stale: true, reason: '锁里没有有效 pid（视为陈旧）' };",
+  },
+  {
+    "name": "release-gate：--only 的凭据也放行（跳过闸门的后门又开了）",
+    "helper": "tools/release-gate.cjs",
+    "test": "test-release-gate.cjs",
+    "from": "if (stamp.only) return { ok: false, reason: '凭据来自 --only ' + stamp.only + '（只跑了一部分闸门），不是全量' };",
+    "to": "if (false) return { ok: false, reason: 'x' };",
+  },
+  {
+    "name": "models：目录为空时一律放行（strict 模式下未知模型被放过）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "return { ok: !strict, name: target, mapped, reason: 'catalog-empty', suggestions: [] };",
+    "to": "return { ok: true, name: target, mapped, reason: 'catalog-empty', suggestions: [] };",
+  },
+  {
+    "name": "models：未知模型在 strict 下也放行（静默替换又回来了）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "    ok: !strict,\n    name: target,\n    mapped,\n    reason: 'unknown',",
+    "to": "    ok: true,\n    name: target,\n    mapped,\n    reason: 'unknown',",
+  },
+  {
+    "name": "models：建议不过滤零分（给用户一堆无关模型名）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "    .filter((x) => x.score > 0)",
+    "to": "    .filter((x) => true)",
+  },
+  {
+    "name": "models：建议条数多给一条（4 → 5）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "    .slice(0, n)",
+    "to": "    .slice(0, n + 1)",
+  },
+  {
+    "name": "models：显示名条目缺 name 也当成命中（返回 undefined 模型名）",
+    "helper": "lib/models.cjs",
+    "test": "test-model-alias.cjs",
+    "from": "    if (byDisp && byDisp.name) {",
+    "to": "    if (byDisp) {",
+  },
+  {
+    "name": "settings-schema：isInt 不再拒绝空字符串（\"\" 被当成 0 写入）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "const isInt = (v) => Number.isInteger(Number(v)) && String(v).trim() !== '' && Number.isFinite(Number(v));",
+    "to": "const isInt = (v) => Number.isInteger(Number(v)) && Number.isFinite(Number(v));",
+  },
+  {
+    "name": "settings-schema：工具别名允许空字符串值",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "    if (typeof v !== 'string' || !v.trim()) return { error: '工具别名的值必须是字符串：' + k };",
+    "to": "    if (typeof v !== 'string') return { error: '工具别名的值必须是字符串：' + k };",
+  },
+  {
+    "name": "settings-schema：别名键/值上限 64 → 65（差一）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "    if (k.length > 64 || v.length > 64) return { error: '工具别名的键和值都不能超过 64 字符' };",
+    "to": "    if (k.length > 65 || v.length > 64) return { error: '工具别名的键和值都不能超过 64 字符' };",
+  },
+  {
+    "name": "settings-schema：call_format 不再小写归一（FENCE 被拒）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "    const v = String(b.call_format).toLowerCase();",
+    "to": "    const v = String(b.call_format);",
+  },
+  {
+    "name": "settings-schema：工具别名接受数组（会被当成对象展开成 {'0':…}）",
+    "helper": "lib/settings-schema.cjs",
+    "test": "test-settings-schema.cjs",
+    "from": "  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { error: '工具别名必须是 JSON 对象' };",
+    "to": "  if (!obj || typeof obj !== 'object') return { error: '工具别名必须是 JSON 对象' };",
+  },
+  {
+    "name": "run-lock：acquire 不透传 hint（新功能静默失效，用户只看到冷冰冰的 reason）",
+    "helper": "tools/run-lock.cjs",
+    "test": "test-run-lock.cjs",
+    "from": "  if (v.busy) return { ok: false, reason: v.reason, stale: false, hint: v.hint };",
+    "to": "  if (v.busy) return { ok: false, reason: v.reason, stale: false };",
+  },
+  {
+    "name": "upstream-error：数据库忙不再算暂态（不重试，用户继续等 2 分钟）",
+    "helper": "lib/upstream-error.cjs",
+    "test": "test-upstream-error.cjs",
+    "from": "SQLITE_BUSY|\\(code:\\s*5\\)/i,\n    transient: true,",
+    "to": "SQLITE_BUSY|\\(code:\\s*5\\)/i,\n    transient: false,",
+  },
+  {
+    "name": "upstream-error：isRetryableDbBusy 放宽成「任何暂态错误」（会对不可重试的形态重试）",
+    "helper": "lib/upstream-error.cjs",
+    "test": "test-upstream-error.cjs",
+    "from": "function isRetryableDbBusy(msg) {\n  return classifyUpstreamError(msg).kind === 'db-locked';",
+    "to": "function isRetryableDbBusy(msg) {\n  return classifyUpstreamError(msg).transient;",
+  },
+  {
+    "name": "upstream-error：建议里删掉「不是你的请求内容有问题」（用户会去改提示词）",
+    "helper": "lib/upstream-error.cjs",
+    "test": "test-upstream-error.cjs",
+    "from": "'这不是你的请求内容有问题：重试通常就能过。'",
+    "to": "'重试通常就能过。'",
+  },
+  {
+    "name": "status-map：库忙不再走专门分支（又给「IPC 是否已连接」的误导建议）",
+    "helper": "lib/status-map.cjs",
+    "test": "test-status-map.cjs",
+    "from": "    if (cls.kind === 'db-locked') {",
+    "to": "    if (false) {",
+  },
+]
