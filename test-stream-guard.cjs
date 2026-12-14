@@ -1,0 +1,48 @@
+// test-stream-guard.cjs —— 4.5.24 流式保守判据（纯函数）
+// 由来：db-busy 重试因 `!res.headersSent` 恒为 false 而长期失效（metrics 恒 0）；
+//       上游报错但吐过思考时静默成功，客户端收到空手停。
+const { canRetryDbBusy, isFailedNoContent, COMPLETED_STATUS } = require('./lib/stream-guard.cjs');
+
+let pass = 0, fail = 0;
+const check = (name, cond, extra) => {
+  if (cond) { pass++; console.log('  ✓ ' + name); }
+  else { fail++; console.log('  ✗ ' + name + (extra === undefined ? '' : ' → ' + JSON.stringify(extra).slice(0, 200))); }
+};
+
+console.log('=== canRetryDbBusy ===');
+const ok = { retried: false, fastEnough: true, clientGone: false, anyDeltaSent: false };
+check('全条件满足 → 可重试', canRetryDbBusy(ok) === true);
+check('已重试过 → 不再重试', canRetryDbBusy({ ...ok, retried: true }) === false);
+check('首轮太慢（长尾）→ 不重试', canRetryDbBusy({ ...ok, fastEnough: false }) === false);
+check('客户端已断开 → 不重试', canRetryDbBusy({ ...ok, clientGone: true }) === false);
+// 这条是 4.5.24 的核心修复：发过 delta（正文或思考）就不能重试
+check('已发过 delta（正文或思考）→ 不重试', canRetryDbBusy({ ...ok, anyDeltaSent: true }) === false);
+check('只发过 SSE 头（anyDeltaSent=false）→ 仍可重试', canRetryDbBusy({ ...ok, anyDeltaSent: false }) === true);
+check('空入参 → 不重试（默认保守）', canRetryDbBusy() === false);
+check('全 false 但 fastEnough 缺省 → 不重试', canRetryDbBusy({ retried: false, clientGone: false, anyDeltaSent: false }) === false);
+
+console.log('\n=== isFailedNoContent ===');
+const base = { content: '', calls: 0, errMsg: 'database is locked', status: 'error' };
+check('上游报错 + 无正文无调用 → true', isFailedNoContent(base) === true);
+check('有正文 → false（正常回答）', isFailedNoContent({ ...base, content: '答案' }) === false);
+check('有工具调用 → false（工具路径正常）', isFailedNoContent({ ...base, calls: 2 }) === false);
+check('无 errMsg → false（不是上游报错）', isFailedNoContent({ ...base, errMsg: '' }) === false);
+check('无 errMsg(null) → false', isFailedNoContent({ ...base, errMsg: null }) === false);
+check('status=completed → false（模型自己停，不动它）', isFailedNoContent({ ...base, status: 'completed' }) === false);
+check('status=ok → false', isFailedNoContent({ ...base, status: 'ok' }) === false);
+check('status=success → false', isFailedNoContent({ ...base, status: 'success' }) === false);
+check('status=done → false', isFailedNoContent({ ...base, status: 'done' }) === false);
+check('status 大写 COMPLETED → false（大小写不敏感）', isFailedNoContent({ ...base, status: 'COMPLETED' }) === false);
+check('status=upstream_error → true', isFailedNoContent({ ...base, status: 'upstream_error' }) === true);
+check('status=upstream_interrupted → true', isFailedNoContent({ ...base, status: 'upstream_interrupted' }) === true);
+check('status 为空 → false（状态未知时不误报）', isFailedNoContent({ ...base, status: '' }) === false);
+check('只有空白正文 → true', isFailedNoContent({ ...base, content: '   \n\t ' }) === true);
+check('空入参 → false', isFailedNoContent() === false);
+
+console.log('\n=== 常量 ===');
+check('COMPLETED_STATUS 是正则', COMPLETED_STATUS instanceof RegExp);
+check('COMPLETED_STATUS 匹配 completed/ok/done', ['completed', 'ok', 'done', 'success', 'complete'].every((x) => COMPLETED_STATUS.test(x)));
+check('COMPLETED_STATUS 不匹配 error/timeout', !['error', 'upstream_error', 'idle_timeout'].some((x) => COMPLETED_STATUS.test(x)));
+
+console.log('\n  合计 ' + (pass + fail) + ' 项：' + pass + ' 通过，' + fail + ' 失败');
+process.exit(fail ? 1 : 0);
