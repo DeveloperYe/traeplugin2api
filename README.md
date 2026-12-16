@@ -680,6 +680,36 @@ warn 模式（重启后生效）    HTTP200  header=not-found   正文「收到�
 
 
 
+### 4.5.26 修网关超时：`idle_timeout_ms = 0` 终于真的等于「不限时」（2026-12-16）
+
+**问题**：长任务跑到一半被切断 / 报错，用户希望「不限时」。而配置里写 `idle_timeout_ms: 0` 无效。
+
+**根因**（一行代码）：
+
+```js
+const idleMs = Number(process.env.TRAE2API_IDLE_TIMEOUT_MS || (cfg && cfg.idle_timeout_ms) || 600000);
+```
+
+`0` 被 `||` 当假值吃掉，最终变成 **600000**（10 分钟）。
+而消费侧明明写着 `if (!idleMs) return;`（不挂定时器 = 不限时）——设计上支持 0，取值却传不进来。
+
+**修法**：新增 `resolveIdleMs({envVal, cfgVal, dflt})`（`lib/stream-guard.cjs`），
+按「是否显式设置」取值：显式 `0` 就是 0（不限时）；空串/null/非法/负数才回退默认。
+
+**同时放宽三处硬编码 RPC 超时**（慢上游下会直接失败），全部改为可配置：
+
+| 配置项 | 默认 | 原硬编码 |
+| --- | --- | --- |
+| `create_session_timeout_ms` | 120000 | 45 s |
+| `send_message_timeout_ms` | 180000 | 90 s |
+| `subscribe_timeout_ms` | 120000 | 60 s |
+
+**测试**：`test-stream-guard` 26 → **36**（+10 条 `resolveIdleMs`，含「配置 0 → 0」「环境变量 0 覆盖配置」）。
+**变异**：+2 条（退回 `||` 写法 / 忽略显式设置），全被杀。
+
+> 教训：`Number(x || y || dflt)` 这种写法会**静默吞掉合法值 0**。
+> 凡「0 是有效取值」的配置，必须用「是否显式设置」判断，不能用 `||` 兜默认。
+
 ### 4.5.25 修 4.5.23 的覆盖盲区：过渡语在 DSH 真实链路上从未生效（2026-12-14）
 
 **故障**：18:49 又一次空手停 —— journal 记 `empty_content`、耗时 57.8 s、思考 12,163 字符、
@@ -4534,7 +4564,7 @@ curl http://127.0.0.1:18790/v1/chat/completions \
 ## 7. 测试
 
 ```bash
-# 全部单测（main：70 个文件 1657 个用例；feat/linux：70 个文件 1657 个用例）
+# 全部单测（main：70 个文件 1667 个用例；feat/linux：70 个文件 1667 个用例）
 node tools/run-tests.cjs        # 推荐：把 cwd 固定到仓库根，并跳过写了 @needs-runtime 的脚本
 # 或者手工一个个跑（必须先在仓库根目录）
 for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
@@ -4584,7 +4614,7 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-attachments.cjs` | 58 | 图片附件：data URL 落盘去重、SSRF 内网拒绝、远程抓取分支、提取与失败占位 |
 | `test-http-integration.cjs` | 93 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
 | `test-tool-result-hint.cjs` | 31 | 末条工具结果后补过渡语：末条 tool/user/system、true/false/自定义/不传、空消息、思考回填共存 |
-| `test-stream-guard.cjs` | 26 | 库忙重试与失败判据：已发 delta 不重试、长尾不重试、报错必报错、完成态不误报 |
+| `test-stream-guard.cjs` | 36 | 库忙重试与失败判据：已发 delta 不重试、长尾不重试、报错必报错、完成态不误报 |
 | `test-lib-coverage.cjs` | 10 | 覆盖闸门：lib 每个模块必须有测试/登记/被引用，测试文件必须进 README |
 | `test-parse-sse.cjs` | 37 | 端到端解析判据：SSE 坏帧 / 工具调用分片 / 判成功理由 |
 | `test-test-files.cjs` | 21 | 测试该不该跑：内容标记判据（名字不再参与） |
