@@ -13,12 +13,16 @@ const check = (name, cond, extra) => {
   else { fail++; console.log('  ✗ ' + name + (extra === undefined ? '' : '  → ' + JSON.stringify(extra))); }
 };
 
-// 沙箱：把 lib/trae.cjs 复制到 tmp/lib，并在 tmp/data 放配置
+// 沙箱：把 lib/ 下所有模块复制到 tmp/lib，并在 tmp/data 放配置。
+// 注意：必须复制整个 lib/ —— trae.cjs 有本地依赖（如 stream-guard.cjs），
+// 只复制单文件会报 Cannot find module（2026-12-16 踩过）。
 function makeSandbox() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't2a-cfg-'));
   fs.mkdirSync(path.join(tmp, 'lib'), { recursive: true });
   fs.mkdirSync(path.join(tmp, 'data'), { recursive: true });
-  fs.copyFileSync(path.join(__dirname, 'lib', 'trae.cjs'), path.join(tmp, 'lib', 'trae.cjs'));
+  for (const f of fs.readdirSync(path.join(__dirname, 'lib'))) {
+    if (f.endsWith('.cjs')) fs.copyFileSync(path.join(__dirname, 'lib', f), path.join(tmp, 'lib', f));
+  }
   return tmp;
 }
 // 用子进程加载（因为 loadConfig 在 require 时就跑，且模块内 DATA 是常量）

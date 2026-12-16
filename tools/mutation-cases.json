@@ -901,5 +901,19 @@
     "test": "test-tool-result-hint.cjs",
     "from": "      if (m.role === 'user' && TraeService.isAutoInjectedUser(m.text)) continue;",
     "to": "      if (false) continue;"
+  },
+  {
+    "name": "timeout：退回 `env||cfg||默认` 写法（配置 0 = 不限时 失效）",
+    "helper": "lib/stream-guard.cjs",
+    "test": "test-stream-guard.cjs",
+    "from": "  if (!Number.isFinite(raw) || raw < 0) return dflt;",
+    "to": "  if (!Number.isFinite(raw) || raw <= 0) return dflt;"
+  },
+  {
+    "name": "timeout：忽略「是否显式设置」，0 被当成未设置（不限时永远设不上）",
+    "helper": "lib/stream-guard.cjs",
+    "test": "test-stream-guard.cjs",
+    "from": "  if (hasEnv) raw = Number(String(o.envVal).trim());",
+    "to": "  if (hasEnv && Number(String(o.envVal).trim()) > 0) raw = Number(String(o.envVal).trim());"
   }
 ]

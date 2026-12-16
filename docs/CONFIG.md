@@ -86,7 +86,10 @@
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `idle_timeout_ms` | `600000`（生产 `240000`） | **空闲看门狗**：连续这么久**没有任何上游事件**才断开（基于「连续无事件」，不是总时长，所以在流的长请求不会被它掐）。触发后返回 `upstream_timeout`。环境变量 `TRAE2API_IDLE_TIMEOUT_MS` 优先 |
+| `idle_timeout_ms` | number | `600000` | 连续多久没有上游事件就判空闲超时。**`0` = 不限时**（4.5.26 修：此前 0 会被 `\|\|` 吃掉变成 600000，设不上去） |
+| `create_session_timeout_ms` | number | `120000` | `create_chat_session` 的单次 RPC 超时（原硬编码 45 s） |
+| `send_message_timeout_ms` | number | `180000` | `send_message` 的单次 RPC 超时（原硬编码 90 s） |
+| `subscribe_timeout_ms` | number | `120000` | `subscribe_events` 的订阅建立超时（原硬编码 60 s） |
 | `stream_keepalive_ms` | `20000`（生产 `15000`） | **空帧保活**：流式静默超过该值就发一个 `delta: {}` 空 chunk（合法块，不污染内容）。用于重置客户端空闲看门狗——客户端只认真正的 chunk，**SSE 注释 `: ping` 不算** |
 | `reasoning_abort_chars` | `0`（关闭） | 思考预算看门狗：思考字符超过该值且尚无正文 → 掐断并用纠偏提示重试一次。`0`=关闭；客户端 `max_tokens` 会把它压到 `min(配置值, max(4000, max_tokens×2))` |
 | `reasoning_context` | `all` | 历史思考回填：`off` / `last` / `all` |
@@ -155,6 +158,9 @@
 | `TRAE2API_ANSWER_COMMANDS` | 未设（=off） | 由网关替 IDE 应答 aiserver 的 `execute_command`：`off` / `poll`（只答两条轮询）/ `all`（连 `getAutoRunConfig`、`getRulesDetails`、`listFolder` 等一并代答）。**生产当前 `all`**（4.0.92）；生效情况看 `/api/status` 的 `aha_answered` / `aha_unanswered` / `aha_off` |
 | `TRAE2API_IDLE_TIMEOUT_MS` | `600000` | 空闲看门狗阈值，优先于 `idle_timeout_ms` |
 | `TRAE2API_REQUEST_TIMEOUT_MS` | `0` | 请求绝对时长上限（0=不限） |
+| `TRAE2API_CREATE_SESSION_TIMEOUT_MS` | `120000` | `create_chat_session` 单次 RPC 超时，优先于 `create_session_timeout_ms` |
+| `TRAE2API_SEND_MESSAGE_TIMEOUT_MS` | `180000` | `send_message` 单次 RPC 超时，优先于 `send_message_timeout_ms` |
+| `TRAE2API_SUBSCRIBE_TIMEOUT_MS` | `120000` | `subscribe_events` 订阅建立超时，优先于 `subscribe_timeout_ms` |
 | `TRAE2API_WARMUP` | — | `0` = 关启动预热 |
 | `TRAE2API_ALLOW_NO_AUTH` | — | `1` = 无口令也启动（仅本机调试，持续告警） |
 | `TRAE2API_DUMP_SSE` | — | `1` = 打印每帧 SSE（排障用，会很大） |

@@ -125,7 +125,7 @@ check('有配置开关 allow_call_format_header', server.includes('allow_call_fo
   check("_rpcOnce 接收 signal", /async _rpcOnce\([^)]*signal/.test(ahaSrc3));
   check("中止后跳过流注册", /跳过注册/.test(ahaSrc3) && /onStream && !aborted/.test(ahaSrc3));
   const traeSrc3 = fs.readFileSync("lib/trae.cjs", "utf8");
-  check("trae 把 signal 传给 aha", /onStream: handle, timeout: 60000, signal/.test(traeSrc3));
+  check("trae 把 signal 传给 aha", /onStream: handle, timeout: [\w.]+, signal/.test(traeSrc3));
 }
 
 // ---------- 传输层错误归因（4.2.1）----------
