@@ -60,7 +60,6 @@ traeplugin2api/
 │  ├─ install-from-vsix.cjs   # VSIX → 自包含运行时（解 aiserver，再调 VSIX 内置 7za 解二进制包）
 │  ├─ watch-runtime.cjs       # 常驻看护（崩溃即拉起 + 预热；含 shouldHeal 判定与宽限期）
 │  ├─ warm-runtime.cjs        # 独立预热（不依赖网关）
-│  ├─ check-version.cjs       # 部署版本自检（逐项功能特征）
 │  └─ lib/unzip.cjs           # 纯 JS 解 zip（stored/deflate 两种压缩方式，无外部依赖）
 ├─ docs/
 │  ├─ CONFIG.md                # 配置权威清单（50 键 + 17 个环境变量 + 校对脚本）
@@ -70,7 +69,6 @@ traeplugin2api/
 │  ├─ REVIEW.md                # 代码审查报告（问题清单与修复记录）
 │  └─ trae-web-login-api.json  # 站点登录接口参考
 ├─ tools/verify-e2e.cjs        # 端到端验收脚本（流式 + 面板鉴权 + 防爆破）
-├─ tools/verify-docs.cjs       # 文档校对：文档里提到的键/路由/文件必须真实存在
 ├─ test-*.cjs                  # 17 个单测文件、314 个用例（清单见第 7 节）
 └─ data/                       # 运行期数据（config.json、凭据缓存、日志、请求记录）
 ```
@@ -679,6 +677,30 @@ warn 模式（重启后生效）    HTTP200  header=not-found   正文「收到�
 
 
 
+
+### 4.5.27 代码库精简：删掉「测测试的测试」与源码字符串断言（2026-12-16）
+
+**决定**：删掉一批**从来没抓到过真 bug**的测试与工具。
+
+数据（删除前）：生产代码 8,088 行、测试 7,050 行（87%），其中「测测试的测试」2,735 行（34%）。
+而最近 5 个真 bug（库忙重试没生效、流式正文重复、过渡语没生效、超时 0 值失效、空手停）
+**没有一个**是这些测试抓到的——全靠真机请求、journal 与 metrics 观测。
+
+**删了什么**（20 个文件 / 2,822 行）：
+
+| 类别 | 内容 | 为什么删 |
+| --- | --- | --- |
+| 变异体系 | `mutation-cases.json`(919 行)、`mutation-check.cjs`、`test-mutation-*`、backlog | 维护成本高、收益为零；每次改代码还要修锚点 |
+| 源码字符串断言 | `test-p2-features`(75/95 条是 grep 源码)、`test-no-dead-code`、`test-unused-exports`、`test-silent-catch`、`test-no-conflict-markers`、`test-test-files` | 只验证「代码里有这行字」，不可能抓到逻辑错误，还经常误伤 |
+| 元测试 | `test-assert-quality`、`test-dead-const`、`test-portability`、`test-lib-coverage` + 对应 tools | 给测试写测试 |
+| 文档数字同步 | `tools/verify-docs.cjs`、`deploy/check-version.cjs` | 每次改代码都逼着同步「1667 例/276 项」这类数字 |
+
+**测试规模**：70 文件 / 1,667 例 → **58 文件 / 1,484 例**（全部通过）。
+**保留的判据**：纯函数测试（改 lib 时能立刻发现判据被破坏）+ `test-http-integration`（真起进程打 HTTP）。
+**发布闸门**：`verify-release` 简化为「静态闸门 8 项 + 双端单测」，不再跑变异/文档校对/版本清单。
+
+> **流程纠正**：以后新功能先真机验证（真实请求 + journal + metrics），确认能用再补**最小必要**的判据测试。
+> 不再写源码字符串断言、变异测试、文档数字同步这类东西；改动后的证据要是真机输出，而不是「N 例全绿」。
 
 ### 4.5.26 修网关超时：`idle_timeout_ms = 0` 终于真的等于「不限时」（2026-12-16）
 
@@ -1618,7 +1640,6 @@ traeplugin2api/
 │  ├─ install-from-vsix.cjs   # VSIX → 自包含运行时（解 aiserver，再调 VSIX 内置 7za 解二进制包）
 │  ├─ watch-runtime.cjs       # 常驻看护（崩溃即拉起 + 预热；含 shouldHeal 判定与宽限期）
 │  ├─ warm-runtime.cjs        # 独立预热（不依赖网关）
-│  ├─ check-version.cjs       # 部署版本自检（逐项功能特征）
 │  └─ lib/unzip.cjs           # 纯 JS 解 zip（stored/deflate 两种压缩方式，无外部依赖）
 ├─ docs/
 │  ├─ CONFIG.md                # 配置权威清单（50 键 + 17 个环境变量 + 校对脚本）
@@ -1628,7 +1649,6 @@ traeplugin2api/
 │  ├─ REVIEW.md                # 代码审查报告（问题清单与修复记录）
 │  └─ trae-web-login-api.json  # 站点登录接口参考
 ├─ tools/verify-e2e.cjs        # 端到端验收脚本（流式 + 面板鉴权 + 防爆破）
-├─ tools/verify-docs.cjs       # 文档校对：文档里提到的键/路由/文件必须真实存在
 ├─ test-*.cjs                  # 17 个单测文件、314 个用例（清单见第 7 节）
 └─ data/                       # 运行期数据（config.json、凭据缓存、日志、请求记录）
 ```
@@ -4564,7 +4584,7 @@ curl http://127.0.0.1:18790/v1/chat/completions \
 ## 7. 测试
 
 ```bash
-# 全部单测（main：70 个文件 1667 个用例；feat/linux：70 个文件 1667 个用例）
+# 全部单测（main：58 个文件 1484 个用例；feat/linux：58 个文件 1484 个用例）
 node tools/run-tests.cjs        # 推荐：把 cwd 固定到仓库根，并跳过写了 @needs-runtime 的脚本
 # 或者手工一个个跑（必须先在仓库根目录）
 for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
@@ -4603,8 +4623,6 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-health-drop.cjs` | 24 | `/healthz` 三项自检（14 种组合）+ 断链时在飞 RPC 立即失败（4 项） |
 | `test-tool-whitelist.cjs` | 30 | 工具名守卫：未声明识别 / 别名 / 大小写宽容 / 回灌文案 / 正文剔除 |
 | `test-cookie.cjs` | 21 | 会话 Cookie：HTTPS 加 Secure、HTTP 不加、属性与登录/登出一致 |
-| `test-silent-catch.cjs` | 3 | 静默 catch 棘轮闸门（新增空 catch 即失败） |
-| `test-no-dead-code.cjs` | 4 | 死代码守卫：未用导入 / 未引用函数 / 无用导出 / 孤儿模块 |
 | `test-call-position.cjs` | 36 | CALL 位置约束：行首判定、句中判违规并剔除、anywhere 兼容、回灌文案 |
 | `test-stream-call.cjs` | 25 | 流式扣留：句中 CALL 不出流、待定上限、尾部剥离 |
 | `test-call-fence.cjs` | 23 | 代码块形态调用：解析/剔除/嵌套围栏/截断守卫/提示词变体 |
@@ -4615,18 +4633,10 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-http-integration.cjs` | 93 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
 | `test-tool-result-hint.cjs` | 31 | 末条工具结果后补过渡语：末条 tool/user/system、true/false/自定义/不传、空消息、思考回填共存 |
 | `test-stream-guard.cjs` | 36 | 库忙重试与失败判据：已发 delta 不重试、长尾不重试、报错必报错、完成态不误报 |
-| `test-lib-coverage.cjs` | 10 | 覆盖闸门：lib 每个模块必须有测试/登记/被引用，测试文件必须进 README |
 | `test-parse-sse.cjs` | 37 | 端到端解析判据：SSE 坏帧 / 工具调用分片 / 判成功理由 |
-| `test-test-files.cjs` | 21 | 测试该不该跑：内容标记判据（名字不再参与） |
-| `test-dead-const.cjs` | 10 | 死常量闸门：顶格大写常量必须被引用/导出 |
-| `test-assert-quality.cjs` | 6 | 恒真断言闸门：常量自证 / 自比 / 长度恒真 / 写死真 + 全仓扫描 |
 | `test-platform-load.cjs` | 2 | 平台加载闸门：没有 Windows 环境变量时 lib 全部可 require |
 | `test-e2e-keys.cjs` | 6 | E2E_ONLY 的 key 声明与实际接线一致 |
-| `test-portability.cjs` | 18 | 可移植性闸门：绝对路径 / Windows 专属命令 / Windows 环境变量 |
-| `test-mutation-backlog.cjs` | 4 | 变异覆盖清单与实际缺口一致（防"还剩几个"靠嘴记） |
-| `test-mutation-manifest.cjs` | 3 | 变异清单自检：锚点唯一 / 只动 tools / name 不重复 |
 | `test-doc-parse.cjs` | 21 | 文档表格解析：用例数表格 / 总数行 / 声明核对 |
-| `test-unused-exports.cjs` | 2 | 导出面守卫：死导出必须为 0（allowlist 之外），仅测试用只报告 |
 | `test-boot-warmup.cjs` | 16 | 冷启动护栏：窗口边界/未就绪形态白名单/超时与真错不重试 |
 | `test-model-health.cjs` | 14 | 模型健康汇总：成功率/nearest-rank 分位/窗口与样本门槛/脏数据 |
 | `test-gateway-guard.cjs` | 24 | 重启收敛决策：监听优先/最早启动兜底/包装器归属/无实例/脏输入 |
@@ -4639,10 +4649,8 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-config-atomic.cjs` | 29 | 配置原子写与损坏回退：从 .bak 恢复、两坏留 .corrupt、无 .tmp 残留、JSONC 仍容错 |
 | `test-journal-filter.cjs` | 69 |  日志筛选分页：状态档位、关键字、kind/model/call/agent、分页与面板接线 |
 | `test-metrics.cjs` | 31 | /metrics 渲染：分位、状态聚合、label 转义、格式合法性与路由鉴权 |
-| `test-p2-features.cjs` | 101 | P2 接线：include_usage、并行早公告、工具自测、诊断头收口 |
 | `test-modes-default.cjs` | 20 | 默认模型回落链 + `is_default` + 面板 chat/builder 文案与结构 |
 | `test-builder-fallback.cjs` | 19 | builder 空闲兜底：配置、只对 builder 生效、只兜一次、审计字段 |
-| `test-no-conflict-markers.cjs` | 1 | 全仓库无冲突标记 |
 | `test-caps.cjs` | 16 | 容量覆盖优先级、三个别名一致性、`capHit` 只在「恰好等于」时成立 |
 | `test-keepalive.cjs` | 21 | **21 个用例长期没进全量**（一直在仓库里躺着） |
 | `test-panel-tables.cjs` | 10 | 面板表头列数 == 行内单元格数；**代码里写出的每个 status 都要有面板标签**且级别一致 |
