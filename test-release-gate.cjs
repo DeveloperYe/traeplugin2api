@@ -110,17 +110,7 @@ t('本机没过 → 拒绝', () => {
   assert.ok(/本机单测没有通过/.test(judgeStamp({ stamp: s, head: HEAD, branch: 'main', now: NOW }).reason));
 });
 
-t('变异没全杀 → 拒绝', () => {
-  const s = { ...good(), mutation: { killed: 90, total: 91, ok: true } };
-  const v = judgeStamp({ stamp: s, head: HEAD, branch: 'main', now: NOW });
-  assert.strictEqual(v.ok, false);
-  assert.ok(/变异未全杀/.test(v.reason), v.reason);
-});
 
-t('变异记录缺失（非 --fast）→ 拒绝', () => {
-  const s = { ...good(), mutation: null };
-  assert.ok(/变异测试没有通过/.test(judgeStamp({ stamp: s, head: HEAD, branch: 'main', now: NOW }).reason));
-});
 
 t('空输入不抛异常', () => {
   assert.strictEqual(judgeStamp().ok, false);

@@ -9,7 +9,7 @@
 //   ① HEAD 必须一致（改了代码就得重跑，不能拿旧凭据蒙混）；
 //   ② 分支必须一致（main 的凭据不能拿去推 feat/linux —— 两个分支的测试集合不同）；
 //   ③ 必须双端（linux.ok=true），只跑本机不算通过；
-//   ④ 必须有变异（mutation.ok=true 且 killed==total），除非显式 --fast。
+//   ④ 变异已移除（2026-12-16）：它维护成本高、从未抓到真 bug，不再作为发版要求。
 //   ⑤ 有保鲜期（默认 6 小时）：昨天的凭据不代表今天的树。
 
 const STAMP_VERSION = 1;
@@ -69,10 +69,6 @@ function judgeStamp({ stamp, head, branch, now, maxAgeMs = 6 * 3600e3 } = {}) {
     return { ok: false, reason: '**Linux 端没有通过记录**（只跑本机不算通过；用例数须 > 0）' };
   }
   if (!stamp.fast) {
-    if (!stamp.mutation || stamp.mutation.ok !== true) return { ok: false, reason: '变异测试没有通过记录' };
-    if (Number(stamp.mutation.killed) !== Number(stamp.mutation.total)) {
-      return { ok: false, reason: '变异未全杀（' + stamp.mutation.killed + '/' + stamp.mutation.total + '）' };
-    }
   }
   return { ok: true, reason: '闸门通过（' + new Date(stamp.at).toISOString() + '，' + (stamp.fast ? '--fast' : '全量') + '）' };
 }

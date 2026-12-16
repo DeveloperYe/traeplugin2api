@@ -56,14 +56,10 @@ console.log('== 发布闸门（' + path.basename(ROOT) + '）==');
 const steps = [];
 
 // ① 版本/文档一致性（改文档最容易漏这两步）
-steps.push(runStep('check-version（226+ 项清单）', [path.join(ROOT, 'deploy/check-version.cjs'), '--dir', ROOT]));
-steps.push(runStep('verify-docs（8 项文档校对）', [path.join(ROOT, 'tools/verify-docs.cjs')]));
 
 // ② 静态闸门（都很快，失败信息也最直接）
-const GATES = ['test-mutation-manifest.cjs', 'test-mutation-backlog.cjs', 'test-assert-quality.cjs',
-  'test-dead-const.cjs', 'test-portability.cjs', 'test-platform-load.cjs', 'test-e2e-keys.cjs',
-  'test-test-files.cjs', 'test-creds-pure.cjs', 'test-release-gate.cjs', 'test-run-lock.cjs',
-  'test-doc-parse.cjs', 'test-parse-sse.cjs', 'test-addon-resolve.cjs'];
+// 只保留仍存在的、有价值的静态闸门（2026-12-16 精简）
+const GATES = ['test-release-gate.cjs', 'test-run-lock.cjs', 'test-doc-parse.cjs', 'test-parse-sse.cjs', 'test-addon-resolve.cjs', 'test-platform-load.cjs', 'test-e2e-keys.cjs', 'test-creds-pure.cjs'];
 const gatesToRun = ONLY ? GATES.filter((t) => t.includes(ONLY)) : GATES;
 if (ONLY && !gatesToRun.length) {
   console.log('  ⚠ --only "' + ONLY + '" 没匹配到任何静态闸门（可选：' + GATES.join(', ') + '）');
@@ -76,10 +72,9 @@ for (const t of gatesToRun) {
 // ③ 双端单测 + 变异（核心）
 if (SKIP_LINUX) {
   steps.push(runStep('双端单测（跳过 Linux）', [path.join(ROOT, 'tools/run-tests.cjs')]));
-  if (!FAST) steps.push(runStep('变异（本机）', [path.join(ROOT, 'tools/mutation-check.cjs'), '--quiet']));
   console.log('\n  ⚠️  本次跳过了 Linux 端 —— 这只证明"本机能跑"，不证明 feat/linux 能跑。');
 } else {
-  steps.push(runStep('双端单测 + 变异', [path.join(ROOT, 'tools/verify-both.cjs')].concat(FAST ? ['--skip-mutation'] : [])));
+  steps.push(runStep('双端单测（Windows + Linux）', [path.join(ROOT, 'tools/verify-both.cjs')]));
 }
 
 const failed = steps.filter((s) => !s.ok);

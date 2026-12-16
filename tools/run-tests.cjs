@@ -89,7 +89,7 @@ console.log('  ' + files.length + ' 文件 / ' + total + ' 例 / 失败文件 ' 
 // 4.5.20：慢文件报告（第十九轮教训：偶发红的那次，它很可能就是最慢的一个，但没人看得见）
 const slow = slowReport(timings);
 if (slow) console.log('  ' + slow);
-for (const k of ['test-p2-features.cjs', 'test-parse-sse.cjs', 'test-doc-parse.cjs', 'test-mutation-manifest.cjs']) {
+for (const k of ['test-http-integration.cjs', 'test-status-map.cjs', 'test-parse-sse.cjs', 'test-doc-parse.cjs']) {
   if (per[k] !== undefined) console.log('    ' + k + ' = ' + per[k]);
 }
 // 4.5.17：本机绿 ≠ 双端绿。第十五轮就因为「只在本机验」而漏掉 feat/linux 起不来。

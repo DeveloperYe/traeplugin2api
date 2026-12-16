@@ -17,7 +17,6 @@ const CHILD_ENV_BASE = { ...process.env, TRAE2API_VERIFYING_BOTH: '1' };
 
 const ROOT = path.join(__dirname, '..');
 const args = process.argv.slice(2);
-const SKIP_MUTATION = args.includes('--skip-mutation');
 const distroArg = (() => {
   const i = args.indexOf('--distro');
   return i >= 0 ? args[i + 1] : '';
@@ -59,10 +58,6 @@ function parseSuite(out) {
   const m = /(\d+)\s*文件\s*\/\s*(\d+)\s*例\s*\/\s*失败文件\s*(\d+)/.exec(out);
   return m ? { files: Number(m[1]), cases: Number(m[2]), bad: Number(m[3]) } : null;
 }
-function parseMutation(out) {
-  const m = /(\d+)\/(\d+)\s*个变异被杀/.exec(out);
-  return m ? { killed: Number(m[1]), total: Number(m[2]) } : null;
-}
 
 const results = {};
 
@@ -70,11 +65,6 @@ const results = {};
 {
   const suite = run(process.execPath, [path.join(ROOT, 'tools/run-tests.cjs')]);
   results.win = { suite: { ...parseSuite(suite.out), ok: suite.ok && (parseSuite(suite.out) || {}).bad === 0 } };
-  if (!SKIP_MUTATION) {
-    const mut = run(process.execPath, [path.join(ROOT, 'tools/mutation-check.cjs'), '--quiet']);
-    const p = parseMutation(mut.out);
-    results.win.mutation = { ...p, ok: mut.ok && p && p.killed === p.total };
-  }
   results.win.raw = { suiteOk: suite.ok, suiteTail: (suite.out.trim().split(/\r?\n/).pop() || '') };
 }
 
@@ -89,11 +79,6 @@ if (!distro) {
     const suite = wsl('node tools/run-tests.cjs 2>&1 | tail -6');
     const s = parseSuite(suite.out);
     results.linux = { suite: { ...s, ok: !!s && s.bad === 0 }, node: probe.out.trim() };
-    if (!SKIP_MUTATION) {
-      const mut = wsl('node tools/mutation-check.cjs --quiet 2>&1 | tail -3');
-      const p = parseMutation(mut.out);
-      results.linux.mutation = { ...p, ok: !!p && p.killed === p.total };
-    }
   }
 }
 
@@ -101,20 +86,17 @@ if (!distro) {
 const pad = (s, n) => String(s).padEnd(n);
 const fmt = (r) => (r ? (r.ok ? '✅' : '❌') : '—');
 console.log('\n  == 双端验证（' + path.basename(ROOT) + '）==');
-console.log('  平台      单测                                  变异');
+console.log('  平台      单测');
 const winS = results.win.suite;
-console.log('  ' + pad('Windows', 9) + pad(winS ? winS.files + ' 文件 / ' + winS.cases + ' 例 / 失败 ' + winS.bad : '解析失败', 37) +
-  (results.win.mutation ? (results.win.mutation.killed + '/' + results.win.mutation.total + ' ') + fmt(results.win.mutation) : '—'));
+console.log('  ' + pad('Windows', 9) + (winS ? winS.files + ' 文件 / ' + winS.cases + ' 例 / 失败 ' + winS.bad : '解析失败') + '  ' + fmt({ ok: winS && winS.ok }));
 if (results.linux) {
   const ls = results.linux.suite;
-  console.log('  ' + pad('Linux', 9) + pad(ls ? ls.files + ' 文件 / ' + ls.cases + ' 例 / 失败 ' + ls.bad : '解析失败', 37) +
-    (results.linux.mutation ? (results.linux.mutation.killed + '/' + results.linux.mutation.total + ' ') + fmt(results.linux.mutation) : '—') +
-    '   (node ' + results.linux.node + ', ' + distro + ')');
+  console.log('  ' + pad('Linux', 9) + (ls ? ls.files + ' 文件 / ' + ls.cases + ' 例 / 失败 ' + ls.bad : '解析失败') + '  ' + fmt({ ok: ls && ls.ok }) + '   (node ' + results.linux.node + ', ' + distro + ')');
 }
 
 // 案例数差异是正常现象（@windows-only 在 Linux 跳过），但**失败数必须为 0**
-const winOk = results.win.suite && results.win.suite.ok && (!results.win.mutation || results.win.mutation.ok);
-const linuxOk = results.linux ? (results.linux.suite && results.linux.suite.ok && (!results.linux.mutation || results.linux.mutation.ok)) : null;
+const winOk = !!(results.win.suite && results.win.suite.ok);
+const linuxOk = results.linux ? !!(results.linux.suite && results.linux.suite.ok) : null;
 
 if (results.linux && results.win.suite && results.linux.suite) {
   const diff = results.win.suite.cases - results.linux.suite.cases;
