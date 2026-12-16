@@ -94,7 +94,6 @@
 | `reasoning_abort_chars` | `0`（关闭） | 思考预算看门狗：思考字符超过该值且尚无正文 → 掐断并用纠偏提示重试一次。`0`=关闭；客户端 `max_tokens` 会把它压到 `min(配置值, max(4000, max_tokens×2))` |
 | `reasoning_context` | `all` | 历史思考回填：`off` / `last` / `all` |
 | `tool_result_hint` | `true` \| `false` \| string | `true` | 末条消息是工具结果时，在其后追加一句过渡语（内置文案见 `lib/trae.cjs` 的 `TOOL_RESULT_HINT`）。带这句的 2x2 实测：空手停 0/22、出 CALL 11/11、思考↓48%、耗时↓39%。`false`=关闭；字符串=自定义文案 |
-| `empty_content_retry` | boolean | `true` | 只思考不输出（有思考、无正文、无 CALL）时，网关自动带强纠偏提示重试一次；重试的思考帧不重发。`false` 关闭。输出预算被思考打满（`capHit`）时不重试 |
 | `reasoning_context_max_chars` | `0` | 单轮思考回填截断上限（0=不限） |
 | `reasoning_context_total_max_chars` | `0` | 思考回填总量上限（0=不限） |
 | `warmup_chat` | `true` | 启动后跑一次极小 chat 预热链路；`false` 或 `TRAE2API_WARMUP=0` 关闭。启动后已有真实请求时自动跳过 |

@@ -678,24 +678,48 @@ warn 模式（重启后生效）    HTTP200  header=not-found   正文「收到�
 
 
 
-### 4.5.28 只思考不输出 → 网关自动纠偏重试一次（2026-12-17）
+### 4.5.29 查清「只思考不输出」根因：模型走了上游原生工具；网关吞了上游 error（2026-12-17）
 
-**问题**：DeepSeek-V4-Pro 偶发「想完了不写」：思考 3 万字、末尾写着 `Let me finalize.`，
-但正文 0 字、无 CALL，上游发 `finish=stop`。网关回 200 + 空正文 + stop，DSH 当正常完成，
-用户看到「突然停了」。实测 thinking 远未打满 Pro 的 131,072 上限，不是预算耗尽。
+**现象**：DeepSeek-V4-Pro 偶发「思考 1–3 万字后突然停，正文 0、无 CALL、finish=stop」，网关记 `empty_content`。
 
-**修法**：检测到 `onlyThinking`（有思考、无正文、无 CALL）且未到 `capHit`（输出预算被思考打满的 16k 上限模型不重试）时，
-网关自动带上强纠偏提示重试一次：
+**复现**（沙箱网关副本 + 真实 aiserver，同一 AHA socket，逐事件落盘）：
+用 12/14 2x2 实验的请求形态（3 个工具、两轮工具结果）连发 15 次 → **1 次复现**，并抓到完整上游事件序列。
 
-> 【系统指令（最高优先级）】你上一轮把内容全写在了内部思考里，实际没有向用户输出任何正文，也没有输出工具调用——用户什么都没收到。本轮必须立刻给出可见结果：要么直接写一段面向用户的正文，要么输出工具调用。禁止只输出思考，禁止把答案留在思考里。
+**发现 1：模型调了上游内置工具（原生 tool_call），不是忘了写。**
+15 次里 **12 次**出现 `tool_call_info.name = Skill`（少数 `SearchCodebase`）——这是 aiserver 自己给模型的原生工具
+（ai-agent 二进制里就有提示词「To use a skill, invoke the Skill tool ...」），不属于网关的文本 CALL 协议。
+复现那次（第 15 次）：`Skill{name:"skill-creator"}` 共 14 次 + `SearchCodebase` 4 次，
+接着上游发 **`error` 事件**收尾：`code 4000009  repeated tool call Skill 8 times`。
+最后一次 `token_usage`：completion=206 / reasoning=161 → **差 45 tokens**，正是那次原生 Skill 调用的量；
+正常样本（无内置调用）没有这个特征。
 
-重试的思考帧**不再发给客户端**（`silentThinking`，避免重复思考），只把重试产出的正文/CALL 发出去；
-重试仍为空就按原样返回。只重试一次。配置 `empty_content_retry: false` 可关。
+**发现 2：网关把「上游 error」吞成了「正常只思考」。**
+`lib/trae.cjs` 的 `handle()` 里 `error` 事件走 `resolveDone({ error: payload })`——**没有 status**；
+而 `isFailedNoContent()` 要求 `status` 非空（`if (!st) return false`）⇒ 判不出失败 ⇒ 落进 `onlyThinking` 分支
+⇒ 200 + 只有思考 + finish=stop。
 
-**验证**：沙箱 `TRAE2API_FAULT_INJECT=empty-once`（第一次只思考、第二次出正文）：
-`test-http-integration` +5 条断言 → **98 项全过**；真机部署后正常请求 200（正文「正常」）、`empty_retries_total` 在 metrics 可见。
+**发现 3：原生 tool_call 被静默忽略。**
+`handle()` 只把 `thought` 与 `finish/answer` 的 `summary` 当正文；`tool_call_info.name` 是 Skill/SearchCodebase 时
+既不转发也不记录——所以之前查不到。
 
-> 边界：这只能「救回」偶发的只思考不输出，不能阻止模型再次发生；发生时会多等一轮。
+**历史数据吻合**：V4-Pro 的 7 条 `empty_content` 里 6 条带 usage，completion−reasoning 为 45/57/47/45/45/110 tokens
+（若真是「想完没写」应为 0；12/13 那条 110 也像是 2–3 次原生调用）。
+而 qwen/Flash/glm 的 16k 上限类 `empty`（completion=reasoning=16000，差 0）是另一类：预算打满。
+
+**修复**（本次）：
+- `lib/trae.cjs`：`error` 事件 → `resolveDone({ error, status: "error" })`，让 `isFailedNoContent` 生效，
+  上游报错不再伪装成正常空回答（`diagnoseEmpty` 给出 `upstream_error` + 上游错误原文）。
+- `lib/trae.cjs`：记录 `nativeCalls`（上游内置工具调用次数）；`server.cjs` 的 `[empty]` / `[empty-content]`
+  日志带上 `上游内置工具调用=[Skill×14, SearchCodebase×4]`。
+- 撤回 4.5.28 的「只思考自动重试」（依据证伪：这不是“想完了忘了写”，是模型走了原生工具 + 上游报错被吞）。
+
+**验证**：用同一沙箱复现脚本重跑 25 次，**第 4 次**又命中这条路径（`repeated tool call Skill 8 times`）——
+修复后 journal 记 `status: "upstream_error"`、`statusDetail: "repeated tool call Skill 8 times"`，
+客户端收到 error 帧；不再像修复前那样记成 `empty_content` + `finish=stop` 让你以为「模型只想不写」。
+（修复前那次 15 连跑里的复现：`empty_content`、思考 13,224 字符、正文 0、finish=stop。）
+
+**还没做（下一步）**：阻止模型走原生工具。可选：① 强化提示词（需实测对比）；
+② 把原生 tool_call 桥接给调用方；③ 探查 aiserver 是否有开关可关内置技能。
 
 ### 4.5.27 代码库精简：删掉「测测试的测试」与源码字符串断言（2026-12-16）
 
@@ -4603,7 +4627,7 @@ curl http://127.0.0.1:18790/v1/chat/completions \
 ## 7. 测试
 
 ```bash
-# 全部单测（main：58 个文件 1487 个用例；feat/linux：58 个文件 1487 个用例）
+# 全部单测（main：58 个文件 1484 个用例；feat/linux：58 个文件 1484 个用例）
 node tools/run-tests.cjs        # 推荐：把 cwd 固定到仓库根，并跳过写了 @needs-runtime 的脚本
 # 或者手工一个个跑（必须先在仓库根目录）
 for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
@@ -4649,7 +4673,7 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-error-respond.cjs` | 23 | 异常兜底：500 JSON / SSE error 帧 + [DONE] / 已结束跳过 / server 接线 |
 | `test-status-map.cjs` | 76 | 状态判定纯函数：空结果/中止/超时/摘要/截断/成功链 + 词表与面板三方一致 |
 | `test-attachments.cjs` | 58 | 图片附件：data URL 落盘去重、SSRF 内网拒绝、远程抓取分支、提取与失败占位 |
-| `test-http-integration.cjs` | 98 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
+| `test-http-integration.cjs` | 93 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
 | `test-tool-result-hint.cjs` | 31 | 末条工具结果后补过渡语：末条 tool/user/system、true/false/自定义/不传、空消息、思考回填共存 |
 | `test-stream-guard.cjs` | 36 | 库忙重试与失败判据：已发 delta 不重试、长尾不重试、报错必报错、完成态不误报 |
 | `test-parse-sse.cjs` | 37 | 端到端解析判据：SSE 坏帧 / 工具调用分片 / 判成功理由 |

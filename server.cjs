@@ -494,8 +494,6 @@ async function handleChat(req, res) {
 const FAULT_INJECT = String(process.env.TRAE2API_FAULT_INJECT || '').trim().toLowerCase();
 // 4.5.21：db-busy-once —— 第一次 runOnce 伪装成上游库忙，之后正常（用来端到端验证自动重试接线）
 let dbBusyInjectCount = 0;
-// 4.5.28：empty-once —— 第一次 runOnce 只吐思考不吐正文，第二次给正文（验证纠偏重试接线）
-let emptyInjectCount = 0;
 // 库忙重试的"首轮耗时上限"：超过它就不重试（速败才值得救；2 分钟的长尾再等一轮只是加倍折磨）
 const DB_BUSY_RETRY_MAX_MS = Math.max(0, Number(process.env.TRAE2API_DB_RETRY_MAX_MS ?? 20000) || 0);
 
@@ -521,7 +519,6 @@ try { body = await readBody(req, CHAT_BODY_LIMIT); } catch (e) {
   let builderFellBack = false;
   let interruptRetried = false;   // 上游中途断开的重试只用一次
 let dbBusyRetried = false;        // 4.5.21：上游"数据库忙"的自动重试只用一次
-  let onlyThinkingRetried = false;   // 4.5.28：只思考不输出的自动纠偏重试只用一次
   let model = body.model || trae.cfg.default_model || 'DeepSeek-V4-Pro';
   // 4.5.2：按模型统计在飞（res 的 close 事件一定会触发，异常路径也能回收）
   bumpInflightModel(model, +1);
@@ -917,21 +914,6 @@ const scanMoreCalls = (d) => {
       return { content, reason: '', usage, status: 'completed',
         abortedForReasoning: false, abortedForBuilderFallback: false, errMsg: null };
     }
-    // 4.5.28 测试注入：第一次只吐思考、不吐正文（模拟"只思考不输出"），第二次给正文
-    if (FAULT_INJECT === 'empty-once') {
-      emptyInjectCount++;
-      if (emptyInjectCount === 1) {
-        const think = '思考片段-只思考不输出';
-        if (emit) emit.thinking(think);
-        reason += think;
-        return { content: '', reason, usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 }, status: 'completed',
-          abortedForReasoning: false, abortedForBuilderFallback: false, errMsg: null };
-      }
-      const ans = '纠偏重试后的正文';
-      content += ans; lastDataAt = Date.now(); if (emit) emit.content(ans);
-      return { content, reason: '', usage: { prompt_tokens: 14, completion_tokens: 4, total_tokens: 18 }, status: 'completed',
-        abortedForReasoning: false, abortedForBuilderFallback: false, errMsg: null };
-    }
     if (effectiveAgentType === 'builder' && BUILDER_FALLBACK_MS > 0 && !opts.noBuilderFallback) {
       // 卡死的特征是「先出几帧、随后长时间静默」，所以按空闲时长判定（每 1/3 阈值查一次）
       const tick = Math.max(1000, Math.min(5000, Math.floor(BUILDER_FALLBACK_MS / 3)));
@@ -951,7 +933,7 @@ const scanMoreCalls = (d) => {
       onThinking: (d) => {
         reason += d;
         lastDataAt = Date.now();
-        if (emit && !opts.silentThinking) emit.thinking(d);   // 4.5.28：纠偏重试时不重发思考帧
+        if (emit) emit.thinking(d);
         if (!opts.noAbort && REASONING_ABORT_CHARS > 0 && !content && reason.length > REASONING_ABORT_CHARS && !abortedForReasoning) {
           abortedForReasoning = true;
           log('[reasoning-abort] 思考已达 ' + reason.length + ' 字符仍未产出正文，掐断并重试');
@@ -1205,6 +1187,11 @@ const scanMoreCalls = (d) => {
     // 但**不能一律归因于输入超限** —— 实测上游在「连接/会话出错」「模型无权限」「瞬时故障」时
     // 同样是空内容 + usage 全 0。这里按证据分级给出原因与排查顺序。
     const emptyAll = !(out.content || "").trim() && !(out.reason || "").trim() && !(out.usage?.prompt_tokens > 0);
+    // 4.5.29：上游内置工具调用（Skill/SearchCodebase 等原生 tool_call）以前被静默忽略；
+    // 空结果/只思考时把次数带进日志——「只思考不输出」的根因就藏在这里。
+    const nativeNote = (Array.isArray(out.nativeCalls) && out.nativeCalls.length)
+      ? ' 上游内置工具调用=[' + out.nativeCalls.map((e) => e[0] + '×' + e[1]).join(', ') + ']'
+      : '';
     // 4.5.24：上游明确报错、且这一轮没有任何正文/工具调用时，即使已经吐过思考也必须报错。
     // 否则会走到 onlyThinking 分支返回「200 + 只有思考 + finish=stop」，客户端表现为静默空手停。
     // 实测来源：库忙（database is locked）在吐过思考后失败的那条路径。
@@ -1215,7 +1202,7 @@ const scanMoreCalls = (d) => {
     });
     if (emptyAll || failedNoContent) {
       const diag = diagnoseEmpty({ status: out.status, errMsg: out.errMsg, transportError: (aha.transportErrorSince ? aha.transportErrorSince(t0) : null) });
-      log('[empty] ' + diag.message + ' 上游状态=' + (out.status || 'null'));
+      log('[empty] ' + diag.message + ' 上游状态=' + (out.status || 'null') + nativeNote);
       trae.stats.fail++;
       recordRequest({
         firstByteMs: firstByteMs || null,
@@ -1268,45 +1255,9 @@ const scanMoreCalls = (d) => {
     // 返回 5xx 会触发客户端"原样重试同一条请求"，模型很可能再做一次同样的长思考再失败（实测 5 连败）；
     // 而返回 200 + 空内容会让客户端走"续跑"路径，附上"上一轮只输出了内部推理，请给出可见回复或工具调用"这类
     // 针对性提示，实测能把它救回来。这里只做记录，便于统计发生率。
-    let onlyThinking = !parsed.calls.length && !(parsed.content || '').trim() && !(out.content || '').trim();
-    // 4.5.28：只思考不输出 → 网关自动纠偏重试一次。
-    //   DSH 收到「200 + 空正文 + finish=stop」只会当任务已完成（用户看到"突然停了"）。
-    //   实测上游偶发"想完不写"（思考 3 万字、末尾 "Let me finalize."，正文 0、无 CALL，finish=stop）。
-    //   这里带强纠偏提示重试一次；重试的思考帧不再发给客户端（silentThinking），只把它的正文/CALL 发出去。
-    if (onlyThinking && !onlyThinkingRetried && !clientGone && trae.cfg.empty_content_retry !== false) {
-      const usage0 = out.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-      const cap0 = Number((trae.cfg.max_tokens_override || {})[model] ?? ((trae.modelsCache && trae.modelsCache.list) || []).find((m) => m && m.name === model)?.max_tokens ?? trae.cfg.model_max_tokens ?? 16000);
-      if (!computeCapHit(usage0, cap0)) {
-        onlyThinkingRetried = true;
-        trae.stats.emptyRetries = (trae.stats.emptyRetries || 0) + 1;
-        log('[empty-retry] 只出思考无正文/无调用（reasoning ' + (out.reason || '').length + ' 字符），自动纠偏重试一次（不重发思考帧）');
-        resetEmitter();
-        const emptyRetryPrompt = prompt + '\n\n【系统指令（最高优先级）】你上一轮把内容全写在了内部思考里，实际没有向用户输出任何正文，也没有输出工具调用——用户什么都没收到。本轮必须立刻给出可见结果：要么直接写一段面向用户的正文，要么输出工具调用。禁止只输出思考，禁止把答案留在思考里。';
-        const retryOut = await runOnce(emptyRetryPrompt, { noAbort: true, silentThinking: true });
-        let retryParsed = { calls: [], content: (retryOut.content || '').trim(), strict: false };
-        if (useTools) {
-          retryParsed = parseCalls(retryOut.content, { position: callPositionMode });
-          if (retryParsed.calls.length) {
-            const partR = partitionCalls(retryParsed.calls, declaredToolNames, toolAliases);
-            retryParsed.calls = partR.ok;
-            retryParsed.undeclared = partR.illegal.map((x) => x.name).filter(Boolean);
-          } else { retryParsed.undeclared = []; }
-        }
-        const retryOk = !!((retryOut.content || '').trim() || (retryParsed.calls || []).length);
-        if (retryOk) {
-          out = retryOut;
-          parsed = retryParsed;
-          log('[empty-retry] 重试有产出：正文 ' + (retryOut.content || '').length + ' 字符 / CALL ' + (retryParsed.calls || []).length + ' 个');
-        } else {
-          log('[empty-retry] 重试仍只有思考（reasoning ' + (retryOut.reason || '').length + ' 字符），按原样返回空内容');
-        }
-        onlyThinking = !parsed.calls.length && !(parsed.content || '').trim() && !(out.content || '').trim();
-      } else {
-        log('[empty-content] 只出思考且输出预算已打满（completion=' + (usage0.completion_tokens || 0) + ' cap=' + cap0 + '），不重试');
-      }
-    }
+    const onlyThinking = !parsed.calls.length && !(parsed.content || '').trim() && !(out.content || '').trim();
     if (onlyThinking) {
-      log('[empty-content] 只出思考无正文/无调用（reasoning ' + (out.reason || '').length + ' 字符），返回空内容交给客户端续跑');
+      log('[empty-content] 只出思考无正文/无调用（reasoning ' + (out.reason || '').length + ' 字符）' + nativeNote + '，返回空内容交给客户端续跑');
       trae.stats.emptyContent = (trae.stats.emptyContent || 0) + 1;
     }
 

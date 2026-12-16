@@ -473,26 +473,6 @@ async function sseCollect(url, opts) {
       );
     }
 
-    // 故障注入：empty-once（第一次只思考不出正文，第二次出正文）
-    // 4.5.28：只思考不输出时网关自动纠偏重试一次；重试的思考帧不重发
-    await stop(child);
-    const PORT_J = await freePort();
-    s = await startServer(sandbox, PORT_J, { TRAE2API_FAULT_INJECT: 'empty-once' });
-    child = s.child;
-    check('注入实例（empty-once）能起来', s.ok, s.log().slice(-300));
-    {
-      const b = 'http://127.0.0.1:' + s.port;
-      const r = await sseCollect(b + '/v1/chat/completions', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'DeepSeek-V4-Pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
-      });
-      check('empty-once：自动重试后正文到达（200）', r.status === 200 && /纠偏重试后的正文/.test(r.text), { status: r.status, text: r.text.slice(0, 220) });
-      check('empty-once：第一次的思考帧只出现一次（重试不重发思考）', (r.text.match(/思考片段-只思考不输出/g) || []).length === 1, r.text.slice(0, 240));
-      check('empty-once：日志记下自动纠偏重试', /\[empty-retry\]/.test(s.log()) && /重试有产出/.test(s.log()), s.log().slice(-300));
-      const md = await (await fetch(b + '/metrics')).text();
-      check('empty-once：metrics 记 empty_retries_total=1', /trae2api_empty_retries_total 1/.test(md), (md.match(/trae2api_empty_retries_total \d+/) || [''])[0]);
-    }
-
     // 故障注入：stream（头已发出后抛 → 只能在流里报错）
     await stop(child);
     const PORT_C = await freePort();
