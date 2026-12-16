@@ -678,6 +678,25 @@ warn 模式（重启后生效）    HTTP200  header=not-found   正文「收到�
 
 
 
+### 4.5.28 只思考不输出 → 网关自动纠偏重试一次（2026-12-17）
+
+**问题**：DeepSeek-V4-Pro 偶发「想完了不写」：思考 3 万字、末尾写着 `Let me finalize.`，
+但正文 0 字、无 CALL，上游发 `finish=stop`。网关回 200 + 空正文 + stop，DSH 当正常完成，
+用户看到「突然停了」。实测 thinking 远未打满 Pro 的 131,072 上限，不是预算耗尽。
+
+**修法**：检测到 `onlyThinking`（有思考、无正文、无 CALL）且未到 `capHit`（输出预算被思考打满的 16k 上限模型不重试）时，
+网关自动带上强纠偏提示重试一次：
+
+> 【系统指令（最高优先级）】你上一轮把内容全写在了内部思考里，实际没有向用户输出任何正文，也没有输出工具调用——用户什么都没收到。本轮必须立刻给出可见结果：要么直接写一段面向用户的正文，要么输出工具调用。禁止只输出思考，禁止把答案留在思考里。
+
+重试的思考帧**不再发给客户端**（`silentThinking`，避免重复思考），只把重试产出的正文/CALL 发出去；
+重试仍为空就按原样返回。只重试一次。配置 `empty_content_retry: false` 可关。
+
+**验证**：沙箱 `TRAE2API_FAULT_INJECT=empty-once`（第一次只思考、第二次出正文）：
+`test-http-integration` +5 条断言 → **98 项全过**；真机部署后正常请求 200（正文「正常」）、`empty_retries_total` 在 metrics 可见。
+
+> 边界：这只能「救回」偶发的只思考不输出，不能阻止模型再次发生；发生时会多等一轮。
+
 ### 4.5.27 代码库精简：删掉「测测试的测试」与源码字符串断言（2026-12-16）
 
 **决定**：删掉一批**从来没抓到过真 bug**的测试与工具。
@@ -4584,7 +4603,7 @@ curl http://127.0.0.1:18790/v1/chat/completions \
 ## 7. 测试
 
 ```bash
-# 全部单测（main：58 个文件 1484 个用例；feat/linux：58 个文件 1484 个用例）
+# 全部单测（main：58 个文件 1487 个用例；feat/linux：58 个文件 1487 个用例）
 node tools/run-tests.cjs        # 推荐：把 cwd 固定到仓库根，并跳过写了 @needs-runtime 的脚本
 # 或者手工一个个跑（必须先在仓库根目录）
 for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
@@ -4630,7 +4649,7 @@ for f in test-*.cjs; do node "$f" || echo "FAIL $f"; done
 | `test-error-respond.cjs` | 23 | 异常兜底：500 JSON / SSE error 帧 + [DONE] / 已结束跳过 / server 接线 |
 | `test-status-map.cjs` | 76 | 状态判定纯函数：空结果/中止/超时/摘要/截断/成功链 + 词表与面板三方一致 |
 | `test-attachments.cjs` | 58 | 图片附件：data URL 落盘去重、SSRF 内网拒绝、远程抓取分支、提取与失败占位 |
-| `test-http-integration.cjs` | 93 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
+| `test-http-integration.cjs` | 98 | 真起子进程打 HTTP：鉴权门、面板登录、metrics、故障注入两种链路、审计字段 |
 | `test-tool-result-hint.cjs` | 31 | 末条工具结果后补过渡语：末条 tool/user/system、true/false/自定义/不传、空消息、思考回填共存 |
 | `test-stream-guard.cjs` | 36 | 库忙重试与失败判据：已发 delta 不重试、长尾不重试、报错必报错、完成态不误报 |
 | `test-parse-sse.cjs` | 37 | 端到端解析判据：SSE 坏帧 / 工具调用分片 / 判成功理由 |
