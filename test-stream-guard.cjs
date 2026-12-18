@@ -9,17 +9,19 @@ const check = (name, cond, extra) => {
   else { fail++; console.log('  ✗ ' + name + (extra === undefined ? '' : ' → ' + JSON.stringify(extra).slice(0, 200))); }
 };
 
-console.log('=== canRetryDbBusy ===');
-const ok = { retried: false, fastEnough: true, clientGone: false, anyDeltaSent: false };
+console.log('=== canRetryDbBusy（4.5.30：多次重试 + 总预算）===');
+const ok = { retries: 0, maxRetries: 3, budgetExhausted: false, clientGone: false, anyDeltaSent: false };
 check('全条件满足 → 可重试', canRetryDbBusy(ok) === true);
-check('已重试过 → 不再重试', canRetryDbBusy({ ...ok, retried: true }) === false);
-check('首轮太慢（长尾）→ 不重试', canRetryDbBusy({ ...ok, fastEnough: false }) === false);
+check('第 2 次（retries=2 < 3）→ 仍可重试', canRetryDbBusy({ ...ok, retries: 2 }) === true);
+check('已到重试上限（retries=3）→ 不再重试', canRetryDbBusy({ ...ok, retries: 3 }) === false);
+check('总预算用完 → 不重试', canRetryDbBusy({ ...ok, budgetExhausted: true }) === false);
 check('客户端已断开 → 不重试', canRetryDbBusy({ ...ok, clientGone: true }) === false);
 // 这条是 4.5.24 的核心修复：发过 delta（正文或思考）就不能重试
 check('已发过 delta（正文或思考）→ 不重试', canRetryDbBusy({ ...ok, anyDeltaSent: true }) === false);
 check('只发过 SSE 头（anyDeltaSent=false）→ 仍可重试', canRetryDbBusy({ ...ok, anyDeltaSent: false }) === true);
 check('空入参 → 不重试（默认保守）', canRetryDbBusy() === false);
-check('全 false 但 fastEnough 缺省 → 不重试', canRetryDbBusy({ retried: false, clientGone: false, anyDeltaSent: false }) === false);
+check('缺 maxRetries → 不重试（默认保守）', canRetryDbBusy({ retries: 0, budgetExhausted: false, clientGone: false, anyDeltaSent: false }) === false);
+check('maxRetries=0 → 不重试', canRetryDbBusy({ ...ok, maxRetries: 0 }) === false);
 
 console.log('\n=== isFailedNoContent ===');
 const base = { content: '', calls: 0, errMsg: 'database is locked', status: 'error' };

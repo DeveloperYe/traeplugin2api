@@ -494,8 +494,16 @@ async function handleChat(req, res) {
 const FAULT_INJECT = String(process.env.TRAE2API_FAULT_INJECT || '').trim().toLowerCase();
 // 4.5.21：db-busy-once —— 第一次 runOnce 伪装成上游库忙，之后正常（用来端到端验证自动重试接线）
 let dbBusyInjectCount = 0;
-// 库忙重试的"首轮耗时上限"：超过它就不重试（速败才值得救；2 分钟的长尾再等一轮只是加倍折磨）
-const DB_BUSY_RETRY_MAX_MS = Math.max(0, Number(process.env.TRAE2API_DB_RETRY_MAX_MS ?? 20000) || 0);
+// 4.5.30：库忙重试从「只重试一次 800ms、首轮超 20s 不救」改成「退避 + 总预算」。
+//   根因（解 ai-agent 的 alaudalog，2026-12-18）：ai-agent 的 model_mgr 批量同步（22 个 function，
+//   约 30s 一轮）平时 ~150ms，偶尔涨到 21–45s；期间 SQLite 写锁被它占着，create_chat_session 等
+//   busy_timeout(10s) 耗尽后报 (code 5) database is locked。实测两类失败：~0.9s 速败、~21.5s（10s×2）。
+//   旧策略两类都没救到（12-18 五次失败：三次数秒内重试一次仍撞锁；两次 21.5s 直接被 20s 上限拦下）。
+//   新策略：退避 800ms×2^k（封顶 8s），总预算 60s 内一直试；前提仍是「没给客户端发过任何 delta」。
+const DB_BUSY_RETRY_BUDGET_MS = Math.max(0, Number(process.env.TRAE2API_DB_RETRY_BUDGET_MS ?? 60000) || 0);
+const DB_BUSY_RETRY_BASE_MS = Math.max(50, Number(process.env.TRAE2API_DB_RETRY_BASE_MS ?? 800) || 800);
+const DB_BUSY_RETRY_CAP_MS = 8000;
+const DB_BUSY_RETRY_MAX = Math.max(0, Number(process.env.TRAE2API_DB_RETRY_MAX ?? 20) || 0);
 
 async function handleChatInner(req, res) {
   if (FAULT_INJECT === 'chat') throw new Error('fault-injection: chat');
@@ -518,7 +526,6 @@ try { body = await readBody(req, CHAT_BODY_LIMIT); } catch (e) {
   req.__agentType = effectiveAgentType;   // 供 handleChat 的兜底 catch 写审计
   let builderFellBack = false;
   let interruptRetried = false;   // 上游中途断开的重试只用一次
-let dbBusyRetried = false;        // 4.5.21：上游"数据库忙"的自动重试只用一次
   let model = body.model || trae.cfg.default_model || 'DeepSeek-V4-Pro';
   // 4.5.2：按模型统计在飞（res 的 close 事件一定会触发，异常路径也能回收）
   bumpInflightModel(model, +1);
@@ -954,6 +961,17 @@ const scanMoreCalls = (d) => {
       : null;
     if (fbTimer) clearInterval(fbTimer);
 
+  // 4.5.30 测试注入：前两次都伪装成 database is locked，第三次成功 → 验证「多次重试」真的生效
+  if (FAULT_INJECT === 'db-busy-twice') {
+    dbBusyInjectCount++;
+    if (dbBusyInjectCount <= 2) {
+      return { content: '', reason: '', usage: null, status: 'error',
+        abortedForReasoning: false, abortedForBuilderFallback: false,
+        errMsg: 'Database error: Execution Error: error returned from database: (code: 5) database is locked' };
+    }
+    return { content: '重试成功', reason: '', usage: null, status: 'completed',
+      abortedForReasoning: false, abortedForBuilderFallback: false, errMsg: null };
+  }
   // 4.5.21 测试注入：第一次调用伪装成 database is locked，触发上层重试；第二次走正常路径
   if (FAULT_INJECT === 'db-busy-slow-once') {
     dbBusyInjectCount++;
@@ -993,26 +1011,36 @@ const scanMoreCalls = (d) => {
       resetEmitter();
       out = await runOnce(prompt, { noAbort: true });
     }
-  // 4.5.21：上游"数据库忙"（SQLITE_BUSY，code 5）是**暂态** —— 2026-12-05 03:55 那次
-  //   用户等 2 分 13 秒才拿到报错，而同一形态的错误在别的时刻是 40–640ms 速败。
-  //   只在「一个字都没发给客户端」时自动重试一次：这种情况下重试是幂等的。
-  //   （若已经吐过正文/思考帧，重试会让客户端收到重复内容，所以宁可不重试。）
-  const firstAttemptMs = Date.now() - firstAttemptT0;
-  const dbBusyFastEnough = firstAttemptMs <= DB_BUSY_RETRY_MAX_MS;
-  // 「能否安全重试」交给纯函数判定（lib/stream-guard.cjs），便于单测与变异
-  const dbBusyRetryable = canRetryDbBusy({
-    retried: dbBusyRetried, fastEnough: dbBusyFastEnough, clientGone, anyDeltaSent,
-  });
-  if (dbBusyRetryable && isRetryableDbBusy(out.errMsg)) {
-    dbBusyRetried = true;
-    log('[upstream-db] 上游数据库忙（database is locked），800ms 后重试一次（尚未发出任何正文/思考帧，重试是幂等的）');
-    trae.stats.dbBusyRetries = (trae.stats.dbBusyRetries || 0) + 1;
-    await new Promise((r) => setTimeout(r, 800));
-    resetEmitter();
-    out = await runOnce(prompt, { noAbort: true });
-  } else if (!dbBusyRetried && isRetryableDbBusy(out.errMsg) && !dbBusyFastEnough) {
-    log('[upstream-db] 上游库忙但首轮耗时 ' + firstAttemptMs + 'ms 已超过重试上限 ' + DB_BUSY_RETRY_MAX_MS + 'ms，不再重试（重试只会让你多等一轮）');
-    trae.stats.dbBusySlowSkips = (trae.stats.dbBusySlowSkips || 0) + 1;
+  // 4.5.21/4.5.24/4.5.30：上游「数据库忙」（SQLITE_BUSY，code 5）是暂态。
+  //   只在「一个字都没发给客户端」时重试才是幂等的；一旦吐过正文/思考帧就不重试（会重复内容）。
+  //   策略：退避 800ms×2^k（封顶 8s）、总预算 60s（DB_BUSY_RETRY_BUDGET_MS）内一直试。
+  //   「能否安全重试」交给纯函数 canRetryDbBusy 判定（lib/stream-guard.cjs），便于单测与变异。
+  {
+    let retries = 0;
+    while (!clientGone && !anyDeltaSent && isRetryableDbBusy(out.errMsg)) {
+      const backoffMs = Math.min(DB_BUSY_RETRY_BASE_MS * Math.pow(2, retries), DB_BUSY_RETRY_CAP_MS);
+      const elapsedMs = Date.now() - firstAttemptT0;
+      const budgetExhausted = elapsedMs + backoffMs > DB_BUSY_RETRY_BUDGET_MS;
+      const canRetry = canRetryDbBusy({
+        retries, maxRetries: DB_BUSY_RETRY_MAX, budgetExhausted, clientGone, anyDeltaSent,
+      });
+      if (!canRetry) {
+        if (budgetExhausted) {
+          log('[upstream-db] 上游库忙，但总预算 ' + DB_BUSY_RETRY_BUDGET_MS + 'ms 已用完（已等 ' + elapsedMs + 'ms，重试 ' + retries + ' 次），不再重试');
+          trae.stats.dbBusySlowSkips = (trae.stats.dbBusySlowSkips || 0) + 1;
+        } else {
+          log('[upstream-db] 上游库忙，重试 ' + retries + ' 次后仍失败（上限 ' + DB_BUSY_RETRY_MAX + ' 次），不再重试');
+          trae.stats.dbBusySlowSkips = (trae.stats.dbBusySlowSkips || 0) + 1;
+        }
+        break;
+      }
+      retries++;
+      log('[upstream-db] 上游数据库忙（database is locked），' + backoffMs + 'ms 后第 ' + retries + ' 次重试（尚未发出任何正文/思考帧，重试是幂等的）');
+      trae.stats.dbBusyRetries = (trae.stats.dbBusyRetries || 0) + 1;
+      await new Promise((r) => setTimeout(r, backoffMs));
+      resetEmitter();
+      out = await runOnce(prompt, { noAbort: true });
+    }
   }
 
   // builder 卡死兜底：本轮一个字都没出就被看门狗中止 → 用 chat 再跑一次（只兜一次）
