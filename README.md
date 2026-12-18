@@ -678,6 +678,45 @@ warn 模式（重启后生效）    HTTP200  header=not-found   正文「收到�
 
 
 
+### 4.5.30 解出 ai-agent 日志、定位 db-busy 根因；库忙重试改为「多档退避 + 60s 总预算」（2026-12-18）
+
+**怎么解的**：ai-agent 的日志 `ai_agent-*.alaudalog` 一直是二进制读不了。本轮按文件头魔数
+`AalG…Atab`（首块偏移 0x98）+ `AALG` 块（22 字节头 + `1.7.16` 版本串，之后是 **raw deflate**）
+解开，解压后再按「类型前缀 + 名字 + 值」的文本记录格式抽出字符串，日志就变成可读的了
+（解压 1.7 MB → 23k 条字符串，两天的日志都验过）。
+
+**根因（ai-agent 自己的写事务冲突，不是外部进程独占）**
+
+- DB 池配置（启动日志）：`[DB] pool config: rw_split=false, write_pool_min=1, write_pool_max=3,
+  read_pool_min=15, read_pool_max=100, acquire_timeout_secs=10, busy_timeout_ms=10000, max_lifetime_secs=7200`
+- `model_mgr` 批量同步：`[model mgr] batch sync completed in 145–191ms, 22 functions`
+  （约 15–30 秒一轮：日志里 8.5 分钟 17 次、17 分钟 62 次），平时很快，偶尔 **1.7 s / 3.7 s / 21 s / 44.6 s**。
+  慢的那几次日志里同时有 `slow statement: INSERT INTO model_config_cache ...`
+  （`Saved model config cache batch, mode: transaction, rows: 22, configs count: 86, db_ms: 20814`）
+  与 `UPDATE "chat_turn" SET "context" = ?` 慢语句。
+- 于是 `create_chat_session`（`create_lite_session` → `create_with_session_id`）在慢同步期间拿不到写锁：
+  - **21.5 s** 那一簇 = `busy_timeout 10 s × 2`（`(code: 5) database is locked`）；
+  - **0.9 s** 那一簇 = 立即 BUSY（不等待；推测是 WAL 下 deferred 事务读→写升级撞上别人已提交）。
+- 时间线核过：12-18 12:48:58–12:50:21 有一次 44.6 s + 一次 21 s 的慢同步，正好覆盖 12:49:30 / 12:49:56 两次 21.5 s 失败。
+- 之前 12-05 记的「1.2 GB + 连跑 3 天」是放大因素，不是根因。
+
+**旧策略为什么没救到**：4.5.21 只重试 1 次（800 ms）、首轮 >20 s 不救。
+12-18 当天 5 次失败：三次 ~0.9 s 速败（重试一次仍撞锁）+ 两次 21.5 s（直接越过 20 s 上限不重试）→ 0 次被救。
+
+**新策略**（`server.cjs` + `lib/stream-guard.cjs`）：
+- 退避 `800ms × 2^k`（封顶 8 s），**总预算 60 s**（`TRAE2API_DB_RETRY_BUDGET_MS`），最多 20 次（`TRAE2API_DB_RETRY_MAX`）；
+- 前提不变：`clientGone` / 已发过 delta 就不重试；
+  `canRetryDbBusy` 改成 `{retries, maxRetries, budgetExhausted, clientGone, anyDeltaSent}`；
+- 预算用完或次数用尽：日志写明原因后照旧把库忙建议返回（日志含「不再重试」）；
+- 旧环境变量 `TRAE2API_DB_RETRY_MAX_MS`（首轮耗时上限）取消。
+
+**测试**：`test-stream-guard` 36 → **38**（新签名 10 条判据）；`test-http-integration` 93 → **98**：
+新增注入 `db-busy-twice`（前两次库忙、第三次成功）5 条断言（重试两次后 200、日志有第 1/2 次重试、metrics ≥2）；
+`db-busy-slow-once` 改设 `TRAE2API_DB_RETRY_BUDGET_MS=100` 钉「预算用完不重试」。全量 **58 文件 / 1489 例 / 0 失败**。
+
+**遗留（根治在上游）**：真正要改的是 ai-agent —— `model_mgr` 的批量同步不应长期持有写事务
+（或对 SQLITE_BUSY 重试）。客户端改不了；我们这侧能做到的就是别让一次库忙把请求直接打死。
+
 ### 4.5.29 查清「只思考不输出」根因：模型走了上游原生工具；网关吞了上游 error（2026-12-17）
 
 **现象**：DeepSeek-V4-Pro 偶发「思考 1–3 万字后突然停，正文 0、无 CALL、finish=stop」，网关记 `empty_content`。
@@ -947,6 +986,8 @@ journal 原文（`data/requests.jsonl` 最后一条，2026-12-05 03:55:17）：
 与 58 s / 99 s / 132 s 长尾。速败是"那一刻写冲突"，重试大概率过；长尾说明运行时真的卡住了，
 再等一轮只是把 2 分钟变 4 分钟。所以重试还带一个**首轮耗时上限**（默认 20 s，
 `TRAE2API_DB_RETRY_MAX_MS` 可调）：超了就**不重试**，改为在日志里写明原因并直接把可操作建议返回。
+（**4.5.30 已改**：根因查明为 ai-agent 的 model_mgr 慢同步（21–45 s），21.5 s 长尾也能被重试救回来；
+改成「退避 + 60 s 总预算」，`TRAE2API_DB_RETRY_MAX_MS` 取消，见 4.5.30。）
 
 **端到端验证（不是只测纯函数）**：给 `server.cjs` 加第三个故障注入模式 `TRAE2API_FAULT_INJECT=db-busy-once`
 （第一次伪装成 `database is locked`，第二次直接返回固定成功），`test-http-integration` 因此多 9 条断言（67 → **77**）：

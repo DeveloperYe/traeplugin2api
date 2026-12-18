@@ -381,10 +381,30 @@ async function sseCollect(url, opts) {
       check('流式 + 库忙一次 → 重试后的正文出现在流里', /重试成功/.test(body), body.slice(0, 260));
       check('流式 + 库忙一次 → 流正常收尾（有 [DONE]）', hasDone, body.slice(-160));
       check('流式 + 库忙一次 → 日志留下 [upstream-db] 重试痕迹', /\[upstream-db\]/.test(s.log()), s.log().slice(-400));
-      check('流式 + 库忙一次 → 只重试一次', (s.log().match(/\[upstream-db\].*重试一次/g) || []).length === 1, s.log().slice(-400));
+      check('流式 + 库忙一次 → 只重试一次', (s.log().match(/\[upstream-db\].*次重试/g) || []).length === 1, s.log().slice(-400));
       // 关键：指标必须 +1（旧 bug 下这里恒为 0）
       const md = await (await fetch(b + '/metrics')).text().catch(() => '');
       check('流式 + 库忙一次 → db_busy_retries_total ≥ 1', /trae2api_db_busy_retries_total (\d+)/.test(md) && Number((md.match(/trae2api_db_busy_retries_total (\d+)/) || [])[1]) >= 1, (md.match(/trae2api_db_busy_retries_total \d+/) || [''])[0]);
+    }
+
+    // 故障注入：db-busy-twice（前两次库忙、第三次成功）—— 4.5.30 新策略：多次退避重试
+    await stop(child);
+    const PORT_T = await freePort();
+    s = await startServer(sandbox, PORT_T, { TRAE2API_FAULT_INJECT: 'db-busy-twice' });
+    child = s.child;
+    check('注入实例（db-busy-twice）能起来', s.ok, s.log().slice(-300));
+    {
+      const b = 'http://127.0.0.1:' + s.port;
+      const r = await fetch(b + '/v1/chat/completions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'DeepSeek-V4-Pro', messages: [{ role: 'user', content: 'hi' }] }),
+      }).catch((e) => ({ status: 0, text: async () => String(e.message) }));
+      const body = await r.text();
+      check('库忙两次 → 重试两次后返回 200', r.status === 200, { status: r.status, body: body.slice(0, 200) });
+      check('库忙两次 → 第三次的正文出现', /重试成功/.test(body), body.slice(0, 200));
+      check('库忙两次 → 日志里有第 1 次、第 2 次重试', /第 1 次重试/.test(s.log()) && /第 2 次重试/.test(s.log()), s.log().slice(-500));
+      const mdT = await (await fetch(b + '/metrics')).text().catch(() => '');
+      check('库忙两次 → db_busy_retries_total ≥ 2', Number((mdT.match(/trae2api_db_busy_retries_total (\d+)/) || [])[1]) >= 2, (mdT.match(/trae2api_db_busy_retries_total \d+/) || [''])[0]);
     }
 
     // 故障注入：db-busy-after-thinking（先吐思考帧、再报库忙）
@@ -401,17 +421,18 @@ async function sseCollect(url, opts) {
         body: JSON.stringify({ model: 'DeepSeek-V4-Pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
       }).catch((e) => ({ status: 0, text: async () => String(e.message) }));
       const body = await r.text();
-      check('发过思考帧后库忙 → 不重试（日志无 [upstream-db] 重试行）', !/\[upstream-db\].*重试一次/.test(s.log()), s.log().slice(-400));
+      check('发过思考帧后库忙 → 不重试（日志无 [upstream-db] 重试行）', !/\[upstream-db\].*次重试/.test(s.log()), s.log().slice(-400));
       check('发过思考帧后库忙 → 思考帧确实发出去了', /思考片段-用于验证不重试/.test(body), body.slice(0, 300));
       check('发过思考帧后库忙 → 报错帧说明是库忙（不是静默失败）', /database is locked|数据库正忙/.test(body), body.slice(-300));
       const md2 = await (await fetch(b + '/metrics')).text().catch(() => '');
       check('发过思考帧后库忙 → 重试计数仍为 0', /trae2api_db_busy_retries_total 0/.test(md2), (md2.match(/trae2api_db_busy_retries_total \d+/) || [''])[0]);
     }
 
-    // 故障注入：db-busy-slow-once + 重试上限 200ms（首轮拖 300ms > 上限 ⇒ 不许重试）
+    // 故障注入：db-busy-slow-once + 总预算 100ms（首轮拖 300ms，已超预算 ⇒ 不许重试）
+    // 4.5.30：旧版是「首轮耗时上限 TRAE2API_DB_RETRY_MAX_MS」，现已改成「总预算 TraE2API_DB_RETRY_BUDGET_MS」。
     await stop(child);
     const PORT_F = await freePort();
-    s = await startServer(sandbox, PORT_F, { TRAE2API_FAULT_INJECT: 'db-busy-slow-once', TRAE2API_DB_RETRY_MAX_MS: '200' });
+    s = await startServer(sandbox, PORT_F, { TRAE2API_FAULT_INJECT: 'db-busy-slow-once', TRAE2API_DB_RETRY_BUDGET_MS: '100' });
     child = s.child;
     check('注入实例（db-busy-slow-once）能起来', s.ok, s.log().slice(-300));
     {
@@ -421,11 +442,11 @@ async function sseCollect(url, opts) {
         body: JSON.stringify({ model: 'DeepSeek-V4-Pro', messages: [{ role: 'user', content: 'hi' }] }),
       }).catch((e) => ({ status: 0, text: async () => String(e.message) }));
       const body = await r.text();
-      // 长尾不该重试：客户端拿到的是 502（而不是等第二轮），且日志写明为什么没重试
-      check('首轮超上限 → 不重试，直接 502', r.status === 502, { status: r.status, body: body.slice(0, 160) });
+      // 预算用完就不该重试：客户端拿到的是 502（而不是等第二轮），且日志写明为什么没重试
+      check('预算用完 → 不重试，直接 502', r.status === 502, { status: r.status, body: body.slice(0, 160) });
       check('502 文案给的是库忙建议（不是 IPC）', /数据库正忙/.test(body) && !/IPC/.test(body), body.slice(0, 240));
-      check('日志写明「不再重试」及原因', /不再重试/.test(s.log()) && /超过重试上限/.test(s.log()), s.log().slice(-400));
-      check('长尾分支没有真的重试', !/\[upstream-db\].*800ms 后重试/.test(s.log()), s.log().slice(-400));
+      check('日志写明「不再重试」及原因', /不再重试/.test(s.log()) && /总预算/.test(s.log()), s.log().slice(-400));
+      check('预算用完分支没有真的重试', !/\[upstream-db\].*次重试/.test(s.log()), s.log().slice(-400));
     }
 
     // 故障注入：echo-ok（固定正文，不碰上游）——校验流式与非流式的正文必须一致
